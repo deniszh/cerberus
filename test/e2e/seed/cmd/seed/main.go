@@ -69,6 +69,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"regexp"
 	"syscall"
 	"time"
 
@@ -81,10 +82,21 @@ func main() {
 		"if non-zero, after the initial seed re-insert all rows every interval "+
 			"(re-anchoring the metric/log windows on the new now64(9)) until "+
 			"SIGTERM/SIGINT. The Playwright fixture passes 30s.")
+	timeSeriesTable := flag.String("timeseries-table", "",
+		"if set, seed a native ClickHouse TimeSeries table of this name (the "+
+			"CERBERUS_METRICS_SOURCE=timeseries layout) instead of the OTel "+
+			"exporter tables. Used by the docker-compose `timeseries` profile.")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+
+	if *timeSeriesTable != "" {
+		if err := runTimeSeries(ctx, *timeSeriesTable, *reSeedInterval); err != nil {
+			log.Fatalf("seed: %v", err)
+		}
+		return
+	}
 
 	if err := run(ctx, *reSeedInterval); err != nil {
 		log.Fatalf("seed: %v", err)
@@ -172,6 +184,126 @@ func run(ctx context.Context, reSeedInterval time.Duration) error {
 			log.Printf("seed: re-seed tick at %s ok", t.Format(time.RFC3339))
 		}
 	}
+}
+
+// tsIdent guards the --timeseries-table value. A ClickHouse table name lands in
+// the CREATE / INSERT DDL text (DDL identifiers can't be bound parameters), so
+// the value — CI/compose config, never user input — is restricted to a bare SQL
+// identifier before it is spliced in.
+var tsIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// runTimeSeries provisions and seeds a native ClickHouse TimeSeries table for
+// the CERBERUS_METRICS_SOURCE=timeseries e2e stack. Unlike the OTel path (where
+// the collector's clickhouseexporter owns table creation), the native metrics
+// table is operator-owned and cerberus never creates it — so here the seeder
+// plays operator: it CREATEs the table (idempotently) and inserts a recent
+// window of samples. The TimeSeries engine and its timeSeries* table functions
+// are experimental, so the connection carries allow_experimental_time_series_table=1
+// for both the CREATE and the INSERT.
+func runTimeSeries(ctx context.Context, table string, reSeedInterval time.Duration) error {
+	if !tsIdent.MatchString(table) {
+		return fmt.Errorf("--timeseries-table %q must be a bare SQL identifier", table)
+	}
+	addr := os.Getenv("CH_ADDR")
+	if addr == "" {
+		return fmt.Errorf("CH_ADDR is required (host:port of the ClickHouse native port)")
+	}
+	database := os.Getenv("CH_DATABASE")
+	if database == "" {
+		database = "otel"
+	}
+
+	conn, err := clickhouse.Open(&clickhouse.Options{
+		Addr: []string{addr},
+		Auth: clickhouse.Auth{
+			Database: database,
+			Username: os.Getenv("CH_USERNAME"),
+			Password: os.Getenv("CH_PASSWORD"),
+		},
+		DialTimeout: 10 * time.Second,
+		// The TimeSeries engine + timeSeriesSelector/Tags/Metrics table
+		// functions are experimental; the setting must be live on the same
+		// connection that runs the CREATE and the INSERT.
+		Settings: clickhouse.Settings{"allow_experimental_time_series_table": 1},
+	})
+	if err != nil {
+		return fmt.Errorf("open clickhouse: %w", err)
+	}
+	defer func() {
+		_ = conn.Close()
+	}()
+
+	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := conn.Ping(pingCtx); err != nil {
+		return fmt.Errorf("ping %s: %w", addr, err)
+	}
+
+	// CREATE TABLE <name> ENGINE = TimeSeries: the engine auto-creates the
+	// samples / tags / metrics inner targets cerberus reads via
+	// timeSeriesSelector / timeSeriesTags / timeSeriesMetrics. Idempotent so a
+	// re-run against a warm volume is a no-op. The identifier was validated
+	// above; the literal `String` args in seedTimeSeries stay bound parameters.
+	//nolint:gosec // G201: table is a validated bare identifier (tsIdent), from CI/compose config, not user input.
+	if err := conn.Exec(ctx, "CREATE TABLE IF NOT EXISTS `"+table+"` ENGINE = TimeSeries"); err != nil {
+		return fmt.Errorf("create TimeSeries table %s: %w", table, err)
+	}
+
+	if err := seedTimeSeries(ctx, conn, table); err != nil {
+		return err
+	}
+	log.Printf("seed: done (timeseries table %s)", table) //nolint:gosec // G706: table is CI/dev config, not user input
+
+	if reSeedInterval <= 0 {
+		return nil
+	}
+
+	log.Printf("seed: entering rolling re-seed loop (interval=%s; SIGTERM/SIGINT to stop)", reSeedInterval)
+	ticker := time.NewTicker(reSeedInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			log.Printf("seed: rolling loop exiting on %v", ctx.Err())
+			return nil
+		case t := <-ticker.C:
+			tickCtx, tickCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			if err := seedTimeSeries(tickCtx, conn, table); err != nil {
+				tickCancel()
+				log.Printf("seed: re-seed tick at %s failed: %v (continuing)", t.Format(time.RFC3339), err)
+				continue
+			}
+			tickCancel()
+			log.Printf("seed: re-seed tick at %s ok", t.Format(time.RFC3339))
+		}
+	}
+}
+
+// seedTimeSeries inserts a deterministic, wall-clock-anchored fixture into the
+// native TimeSeries table: two `up` series (job=api, instance a/b) for the
+// instant path, and one ascending `http_requests_total` counter carrying four
+// samples across the last ~90s for the rate() range path. now64(3) re-anchors
+// each series on the current time, so a query at any wall-clock moment sees a
+// window at most one re-seed tick stale (mirrors the OTel seeder's now64
+// discipline). The `time_series` column is Array(Tuple(DateTime64(3), Float64)).
+func seedTimeSeries(ctx context.Context, conn driver.Conn, table string) error {
+	// Static VALUES body; only the validated table identifier is spliced. The
+	// metric names / tag values are literals, not parameters, matching the OTel
+	// seeder's static-SQL style (the engine keys a series by metric_name+tags,
+	// so repeated inserts of the same key accumulate as samples of one series).
+	//nolint:gosec // G201: table is a validated bare identifier (tsIdent); the rest of the statement is static.
+	stmt := "INSERT INTO `" + table + "` (metric_name, tags, time_series) VALUES " +
+		"('up', map('job', 'api', 'instance', 'a'), [(now64(3), 1.0)]), " +
+		"('up', map('job', 'api', 'instance', 'b'), [(now64(3), 1.0)]), " +
+		"('http_requests_total', map('job', 'api', 'instance', 'a'), [" +
+		"(now64(3) - toIntervalSecond(90), 100.0), " +
+		"(now64(3) - toIntervalSecond(60), 130.0), " +
+		"(now64(3) - toIntervalSecond(30), 160.0), " +
+		"(now64(3), 190.0)])"
+	if err := conn.Exec(ctx, stmt); err != nil {
+		return fmt.Errorf("insert TimeSeries fixture: %w", err)
+	}
+	return nil
 }
 
 // Table-wait tuning. The collector's clickhouseexporter creates every OTel

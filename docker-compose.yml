@@ -413,6 +413,77 @@ services:
       retries: 12
       start_period: 5s
 
+  # --- Native TimeSeries metrics source (opt-in: docker compose --profile timeseries up) -
+  # A SECOND cerberus head that reads metrics from an operator-provisioned native
+  # ClickHouse `TimeSeries` table (CERBERUS_METRICS_SOURCE=timeseries) instead of
+  # the five OTel metrics tables; logs + traces still read the OTel tables. Since
+  # cerberus never creates the native metrics table, `seed-timeseries` plays
+  # operator: it CREATEs the table and fills a recent sample window, then exits so
+  # this head's boot preflight sees a valid table. Both gated behind the
+  # `timeseries` profile so the default compose-smoke never starts them — the
+  # required gate is untouched. Drive the local e2e with `just e2e-timeseries`.
+  # Needs ClickHouse >= 25.10 (the compose `clickhouse` pin is 26.6).
+  seed-timeseries:
+    image: cerberus-seed:dev
+    pull_policy: build
+    profiles: [timeseries]
+    build:
+      context: .
+      dockerfile: Dockerfile.local
+      target: seed
+    networks: [cerberus-dev]
+    environment:
+      CH_ADDR: "clickhouse:9000"
+      CH_DATABASE: "otel"
+      CH_USERNAME: "cerberus"
+      CH_PASSWORD: "cerberus"
+    # One-shot (no --re-seed-interval): CREATE the TimeSeries table + seed a
+    # recent window, then exit 0 so cerberus-timeseries can gate on
+    # service_completed_successfully.
+    command: ["--timeseries-table=prometheus"]
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+
+  cerberus-timeseries:
+    image: cerberus:dev
+    pull_policy: build
+    profiles: [timeseries]
+    build:
+      context: .
+      dockerfile: Dockerfile.local
+    networks: [cerberus-dev]
+    environment:
+      CERBERUS_HTTP_ADDR: ":8080"
+      CERBERUS_CH_ADDR: "clickhouse:9000"
+      CERBERUS_CH_DATABASE: "otel"
+      CERBERUS_CH_USERNAME: "cerberus"
+      CERBERUS_CH_PASSWORD: "cerberus"
+      CERBERUS_CH_DIAL_TIMEOUT: "10s"
+      CERBERUS_AUTO_CREATE_SCHEMA: "false"
+      CERBERUS_CH_QUERY_MAX_MEMORY: "1073741824"
+      # The difference from the `cerberus` head: read metrics from the native
+      # TimeSeries table. Logs + traces still resolve to the OTel tables the
+      # collector provisions, so this head still depends on otel-collector.
+      CERBERUS_METRICS_SOURCE: "timeseries"
+      CERBERUS_SCHEMA_METRICS_TIMESERIES_TABLE: "prometheus"
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+      # The native metrics table must exist before this head's boot preflight.
+      seed-timeseries:
+        condition: service_completed_successfully
+    ports:
+      - "8082:8080"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/cerberus", "--version"]
+      interval: 5s
+      timeout: 2s
+      retries: 12
+      start_period: 5s
+
   grafana:
     image: grafana/grafana:12.2.9
     networks: [cerberus-dev]

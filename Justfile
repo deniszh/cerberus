@@ -1115,6 +1115,25 @@ compose-grafana-smoke:
         CERBERUS_URL=http://localhost:8080 \
         npx playwright test compose_grafana_smoke.spec.ts --reporter=list
 
+# Native ClickHouse TimeSeries metrics-source e2e (local-only; wired into no CI
+# lane). Brings up the docker-compose `timeseries` profile — ClickHouse 26.6, a
+# seed-timeseries one-shot that provisions + fills a native TimeSeries table, and
+# a cerberus head at :8082 in CERBERUS_METRICS_SOURCE=timeseries mode — waits for
+# its /readyz, runs the e2e_timeseries-tagged Go test against the real binary,
+# then always tears the profile down. Needs Docker + a ClickHouse >= 25.10 image
+# (the compose pin is 26.6, above the 25.10 TimeSeries-engine floor).
+e2e-timeseries:
+    @echo "==> e2e-timeseries: up (compose timeseries profile)"
+    docker compose --profile timeseries up -d --wait --wait-timeout 300 \
+        clickhouse otel-collector seed-timeseries cerberus-timeseries
+    @echo "==> waiting for cerberus-timeseries /readyz at :8082"
+    curl -sf --retry 30 --retry-delay 2 --retry-all-errors http://localhost:8082/readyz
+    @echo "==> running e2e_timeseries tests (teardown always follows)"
+    status=0; \
+        go test -tags=e2e_timeseries -count=1 -v ./test/e2e/... || status=$?; \
+        docker compose --profile timeseries down -v; \
+        exit $status
+
 # === Compatibility (prometheus/compliance differential harness) ===
 
 # Run the PromQL compatibility suite end-to-end. Slow; expect minutes.
