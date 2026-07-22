@@ -570,8 +570,15 @@ func checkTimeSeries(ctx context.Context, q Querier, database, table string) (pr
 	if table == "" {
 		return []string{"native TimeSeries metrics table is empty"}, false, nil
 	}
+	// Select the columns bare — QueryNameTypePairs binds positionally, so no
+	// aliases are needed. Crucially, do NOT alias `engine` to `name`: ClickHouse
+	// resolves a WHERE-clause identifier to a matching SELECT alias, so
+	// `engine AS name ... WHERE name = <table>` silently degrades to
+	// `WHERE engine = <table>` (never true), making every present TimeSeries
+	// table look absent. The e2e lane (test/e2e/e2e_timeseries_test.go) caught
+	// this; the stubbed unit test could not model the alias resolution.
 	sql, args := chsql.NewQuery().
-		Select(chsql.As(chsql.Col("engine"), "name"), chsql.As(chsql.Col("create_table_query"), "type")).
+		Select(chsql.Col("engine"), chsql.Col("create_table_query")).
 		From(chsql.Qual("system", "tables")).
 		Where(
 			chsql.Eq(chsql.Col("database"), chsql.Lit(database)),
