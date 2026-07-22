@@ -20,6 +20,14 @@ profile.cov
 # Dependency directories (remove the comment below to include it)
 # vendor/
 
+# Root-level npm tooling for the commit-msg hook's commitlint (see justfile
+# `hooks-install`): `npm install --no-save @commitlint/cli
+# @commitlint/config-conventional` writes these into the repo root so
+# `npx --no -- commitlint` resolves the bin locally. Never committed — the CI
+# `lint` job installs the same pinned packages ephemerally.
+/node_modules/
+/package-lock.json
+
 # Go workspace file
 go.work
 go.work.sum
@@ -73,3 +81,5 @@ test/e2e/playwright/playwright-report/
 /compatibility/prometheus/compat-score.json
 /compatibility/prometheus/rejection-parity.json
 /compatibility/prometheus/upstream/promql/cmd/promql-compliance-tester/promql-compliance-tester
+# Added by code-review-graph
+.code-review-graph/
