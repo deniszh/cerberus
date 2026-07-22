@@ -82,6 +82,8 @@ func rewriteLeafNode(n Node) (out Node, changed, handled bool) {
 	switch v := n.(type) {
 	case *Scan:
 		return v, false, true
+	case *TimeSeriesScan:
+		return v, false, true
 	case *OneRow:
 		return v, false, true
 	case *StepGrid:

@@ -294,7 +294,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	schemaReady := setupSchema(ctx, logger, client, cfg.ClickHouse, applyCfg, cfg.AutoCreateSchema, cfg.AutoCreateDatabase)
+	schemaReady := setupSchema(ctx, logger, client, cfg.ClickHouse, applyCfg, autoCreateSignals(cfg.Schema), cfg.AutoCreateSchema, cfg.AutoCreateDatabase)
 
 	// Boot-time requirements preflight (ON by default). It MUST run AFTER
 	// the schema-create step above — on a fresh DB cerberus has just
@@ -1209,6 +1209,7 @@ func setupSchema(
 	client *chclient.Client,
 	chCfg chclient.Config,
 	applyCfg ddl.Config,
+	signals []ddl.Signal,
 	autoCreateSchema, autoCreateDatabase bool,
 ) health.SchemaReadyFunc {
 	ready := new(atomic.Bool)
@@ -1248,10 +1249,10 @@ func setupSchema(
 		"create_database", autoCreateDatabase,
 		"cluster", applyCfg.Cluster,
 		"replicated_db", applyCfg.DatabaseEngine.Replicated,
-		"signals", "metrics,logs,traces",
+		"signals", signals,
 	)
 	apply := func(ctx context.Context) error {
-		return ddl.ApplyWithConfig(ctx, applyConn, applyCfg, ddl.All)
+		return ddl.ApplyWithConfig(ctx, applyConn, applyCfg, signals)
 	}
 	if err := apply(ctx); err != nil {
 		logger.Warn(
@@ -1265,6 +1266,13 @@ func setupSchema(
 	logger.Info("OTel ClickHouse schema ready")
 	ready.Store(true)
 	return ready.Load
+}
+
+func autoCreateSignals(metrics schema.Metrics) []ddl.Signal {
+	if metrics.IsTimeSeries() {
+		return []ddl.Signal{ddl.Logs, ddl.Traces}
+	}
+	return ddl.All
 }
 
 // bootstrapDatabase is ClickHouse's always-present database. The auto-create

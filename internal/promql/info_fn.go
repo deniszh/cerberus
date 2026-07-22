@@ -3,6 +3,7 @@ package promql
 import (
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
@@ -109,6 +110,11 @@ func lowerInfoMetric(infoName string, dataMatchers []*labels.Matcher, s schema.M
 	sel := &parser.VectorSelector{
 		Name:          infoName,
 		LabelMatchers: matchers,
+	}
+	if s.IsTimeSeries() {
+		start, end := timeRangeForSelector(ctx, sel, nil, 0)
+		ctx.timeSeriesStart = time.UnixMilli(start).UTC()
+		ctx.timeSeriesEnd = time.UnixMilli(end).UTC()
 	}
 	return lowerVectorSelector(sel, s, ctx)
 }

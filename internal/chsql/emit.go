@@ -186,6 +186,8 @@ func (e *emitter) emitNode(n chplan.Node) error {
 	switch v := n.(type) {
 	case *chplan.Scan:
 		return e.emitScan(v)
+	case *chplan.TimeSeriesScan:
+		return e.emitTimeSeriesScan(v)
 	case *chplan.OneRow:
 		return e.emitOneRow(v)
 	case *chplan.StepGrid:

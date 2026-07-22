@@ -268,8 +268,10 @@ also honored by the OTel Go SDK and merge with these. See
 ## Schema provisioning
 
 The auto-create hook (off by default) runs the idempotent OTel-CH exporter DDL
-at startup before HTTP serving begins. Every knob below shapes that DDL and is
-a no-op unless `CERBERUS_AUTO_CREATE_SCHEMA=true`. `CERBERUS_REQUIREMENTS_CHECK`
+at startup before HTTP serving begins. In native TimeSeries metrics mode it
+creates only the OTel logs and traces tables; the metrics table remains
+operator-owned. Every knob below shapes that DDL and is a no-op unless
+`CERBERUS_AUTO_CREATE_SCHEMA=true`. `CERBERUS_REQUIREMENTS_CHECK`
 gates the boot-time version + schema-shape preflight that runs after the
 auto-create step. The schema-shape table-name overrides
 (`CERBERUS_SCHEMA_*_TABLE`) and the Prometheus resource-label allowlist
@@ -348,6 +350,8 @@ Two further env-var families shape ClickHouse interaction but are resolved by
 viper default and are documented in
 [`observability.md`](observability.md#schema-shape-overrides):
 
+- **Metrics source** - `CERBERUS_METRICS_SOURCE=otel|timeseries`; native mode
+  requires `CERBERUS_SCHEMA_METRICS_TIMESERIES_TABLE`.
 - **Schema-shape table-name overrides** - `CERBERUS_SCHEMA_METRICS_*_TABLE`,
   `CERBERUS_SCHEMA_LOGS_TABLE`, `CERBERUS_SCHEMA_TRACES_TABLE` - the table
   names cerberus reads when the ClickHouse layout deviates from the OTel-CH

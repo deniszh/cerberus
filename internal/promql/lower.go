@@ -42,6 +42,9 @@ var tracer = otel.Tracer("github.com/tsouza/cerberus/internal/promql")
 func Lower(ctx context.Context, expr parser.Expr, s schema.Metrics) (chplan.Node, error) {
 	_, span := tracer.Start(ctx, cerbtrace.SpanLower, trace.WithAttributes(cerbtrace.AttrQL.String("promql")))
 	defer span.End()
+	if s.IsTimeSeries() {
+		return nil, fmt.Errorf("promql: native TimeSeries source requires query evaluation time context (use LowerAt)")
+	}
 	plan, err := lower(expr, s, lowerCtx{lowerers: RangeLowerers{}.withDefaults()})
 	if err != nil {
 		span.RecordError(err)
@@ -115,12 +118,21 @@ type LowerOpts struct {
 func LowerAtRangeOpts(ctx context.Context, expr parser.Expr, s schema.Metrics, start, end time.Time, step time.Duration, opts LowerOpts) (chplan.Node, error) {
 	_, span := tracer.Start(ctx, cerbtrace.SpanLower, trace.WithAttributes(cerbtrace.AttrQL.String("promql")))
 	defer span.End()
-	plan, err := lower(expr, s, lowerCtx{
+	lowerContext := lowerCtx{
 		start:    start,
 		end:      end,
 		step:     step,
 		lowerers: opts.Lowerers.withDefaults(),
-	})
+	}
+	var err error
+	if s.IsTimeSeries() {
+		lowerContext, err = withTimeSeriesBounds(expr, lowerContext)
+		if err != nil {
+			span.RecordError(err)
+			return nil, err
+		}
+	}
+	plan, err := lower(expr, s, lowerContext)
 	if err != nil {
 		span.RecordError(err)
 		return nil, err
@@ -149,7 +161,15 @@ func LowerAtRangeOpts(ctx context.Context, expr parser.Expr, s schema.Metrics, s
 func LowerMetadataRange(ctx context.Context, expr parser.Expr, s schema.Metrics, start, end time.Time) (chplan.Node, error) {
 	_, span := tracer.Start(ctx, cerbtrace.SpanLower, trace.WithAttributes(cerbtrace.AttrQL.String("promql")))
 	defer span.End()
-	plan, err := lower(expr, s, lowerCtx{start: start, end: end, metadataFullRange: true, lowerers: RangeLowerers{}.withDefaults()})
+	lowerContext := lowerCtx{start: start, end: end, metadataFullRange: true, lowerers: RangeLowerers{}.withDefaults()}
+	if s.IsTimeSeries() {
+		if start.IsZero() || end.IsZero() {
+			return nil, fmt.Errorf("promql: native TimeSeries metadata requires a bounded time range")
+		}
+		lowerContext.timeSeriesStart = start.UTC()
+		lowerContext.timeSeriesEnd = end.UTC()
+	}
+	plan, err := lower(expr, s, lowerContext)
 	if err != nil {
 		span.RecordError(err)
 		return nil, err
@@ -333,6 +353,9 @@ func lowerHistogramSelectorInput(
 }
 
 func lowerVectorSelector(v *parser.VectorSelector, s schema.Metrics, ctx lowerCtx) (chplan.Node, error) {
+	if s.IsTimeSeries() {
+		return lowerTimeSeriesVectorSelector(v, s, ctx)
+	}
 	metricName := metricNameFromMatchers(v.LabelMatchers)
 	// Resolve the candidate physical tables for this matcher.
 	//

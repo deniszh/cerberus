@@ -41,6 +41,10 @@ import "context"
 // the package note in internal/chsql/range_window_native.go).
 const SettingExperimentalTSGridAggregate = "allow_experimental_time_series_aggregate_functions"
 
+// SettingExperimentalTimeSeriesTable gates ClickHouse's TimeSeries engine and
+// its associated table functions.
+const SettingExperimentalTimeSeriesTable = "allow_experimental_time_series_table"
+
 // WithTSGridSetting returns a ctx that signals the data-plane query
 // methods to add SettingExperimentalTSGridAggregate=1 to the per-query
 // ClickHouse settings map. The engine calls this ONLY when the emitted
@@ -59,4 +63,10 @@ const SettingExperimentalTSGridAggregate = "allow_experimental_time_series_aggre
 // concurrent requests, one native and one not, never cross-contaminate.
 func WithTSGridSetting(ctx context.Context) context.Context {
 	return WithQuerySetting(ctx, SettingExperimentalTSGridAggregate, 1)
+}
+
+// WithTimeSeriesTableSetting enables ClickHouse's experimental TimeSeries
+// table surface for exactly the request that reads it.
+func WithTimeSeriesTableSetting(ctx context.Context) context.Context {
+	return WithQuerySetting(ctx, SettingExperimentalTimeSeriesTable, 1)
 }

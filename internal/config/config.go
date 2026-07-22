@@ -744,6 +744,10 @@ const configFileBaseName = "cerberus"
 //	                                           the wire
 func FromEnv() (Config, error) {
 	v := newLoader()
+	metrics, err := schema.DefaultMetricsFromEnv()
+	if err != nil {
+		return Config{}, err
+	}
 
 	dial, err := getDuration(v, envCHDialTimeout)
 	if err != nil {
@@ -772,36 +776,9 @@ func FromEnv() (Config, error) {
 	if connMaxLifetime <= 0 {
 		return Config{}, fmt.Errorf("%s: must be > 0, got %s", envCHConnMaxLifetime, connMaxLifetime)
 	}
-	keepAliveEnabled, err := getBool(v, envCHKeepAliveEnabled)
+	keepAlive, err := keepAliveFromEnv(v)
 	if err != nil {
 		return Config{}, err
-	}
-	keepAliveIdle, err := getDuration(v, envCHKeepAliveIdle)
-	if err != nil {
-		return Config{}, err
-	}
-	keepAliveInterval, err := getDuration(v, envCHKeepAliveInterval)
-	if err != nil {
-		return Config{}, err
-	}
-	keepAliveCount, err := getInt(v, envCHKeepAliveCount)
-	if err != nil {
-		return Config{}, err
-	}
-	// Validate the keepalive timing knobs only when keepalive is enabled —
-	// a degenerate idle/interval/count would arm a useless or never-firing
-	// probe schedule. When disabled the values are inert, so they are not
-	// gated (mirrors how the breaker knobs are inert when the breaker is off).
-	if keepAliveEnabled {
-		if keepAliveIdle <= 0 {
-			return Config{}, fmt.Errorf("%s: must be > 0, got %s", envCHKeepAliveIdle, keepAliveIdle)
-		}
-		if keepAliveInterval <= 0 {
-			return Config{}, fmt.Errorf("%s: must be > 0, got %s", envCHKeepAliveInterval, keepAliveInterval)
-		}
-		if keepAliveCount <= 0 {
-			return Config{}, fmt.Errorf("%s: must be > 0, got %d", envCHKeepAliveCount, keepAliveCount)
-		}
 	}
 	maxSamples, err := getInt64(v, envQueryMaxSamples)
 	if err != nil {
@@ -874,24 +851,19 @@ func FromEnv() (Config, error) {
 		maxOpen:         maxOpenConns,
 		maxIdle:         maxIdleConns,
 		connMaxLifetime: connMaxLifetime,
-		keepAlive: keepAliveInputs{
-			enabled:  keepAliveEnabled,
-			idle:     keepAliveIdle,
-			interval: keepAliveInterval,
-			probes:   keepAliveCount,
-		},
-		maxSamples:   maxSamples,
-		maxMemory:    maxMemory,
-		queryTimeout: queryTimeout,
-		breaker:      breaker,
-		extra:        surface.ch,
+		keepAlive:       keepAlive,
+		maxSamples:      maxSamples,
+		maxMemory:       maxMemory,
+		queryTimeout:    queryTimeout,
+		breaker:         breaker,
+		extra:           surface.ch,
 	})
 	return Config{
 		HTTPAddr:                getString(v, envHTTPAddr),
 		HTTPServer:              surface.httpServer,
 		LokiTailWriteTimeout:    surface.lokiTailWriteTimeout,
 		ClickHouse:              chCfg,
-		Schema:                  schema.DefaultOTelMetricsFromEnv(),
+		Schema:                  metrics,
 		Logs:                    schema.DefaultOTelLogsFromEnv(),
 		Traces:                  schema.DefaultOTelTracesFromEnv(),
 		AutoCreateSchema:        flags.AutoCreate,
@@ -909,6 +881,48 @@ func FromEnv() (Config, error) {
 		OTLP:                    otlp,
 		Admit:                   admit,
 		EnabledHeads:            enabledHeads,
+	}, nil
+}
+
+// keepAliveFromEnv reads the CERBERUS_CH_KEEPALIVE_* knobs from the viper
+// loader. The timing knobs (idle / interval / count) are validated only when
+// keepalive is enabled — a degenerate idle/interval/count would arm a useless
+// or never-firing probe schedule. When disabled the values are inert, so they
+// are not gated (mirrors how the breaker knobs are inert when the breaker is
+// off).
+func keepAliveFromEnv(v *viper.Viper) (keepAliveInputs, error) {
+	enabled, err := getBool(v, envCHKeepAliveEnabled)
+	if err != nil {
+		return keepAliveInputs{}, err
+	}
+	idle, err := getDuration(v, envCHKeepAliveIdle)
+	if err != nil {
+		return keepAliveInputs{}, err
+	}
+	interval, err := getDuration(v, envCHKeepAliveInterval)
+	if err != nil {
+		return keepAliveInputs{}, err
+	}
+	count, err := getInt(v, envCHKeepAliveCount)
+	if err != nil {
+		return keepAliveInputs{}, err
+	}
+	if enabled {
+		if idle <= 0 {
+			return keepAliveInputs{}, fmt.Errorf("%s: must be > 0, got %s", envCHKeepAliveIdle, idle)
+		}
+		if interval <= 0 {
+			return keepAliveInputs{}, fmt.Errorf("%s: must be > 0, got %s", envCHKeepAliveInterval, interval)
+		}
+		if count <= 0 {
+			return keepAliveInputs{}, fmt.Errorf("%s: must be > 0, got %d", envCHKeepAliveCount, count)
+		}
+	}
+	return keepAliveInputs{
+		enabled:  enabled,
+		idle:     idle,
+		interval: interval,
+		probes:   count,
 	}, nil
 }
 

@@ -17,6 +17,7 @@ func allNodeKinds() []chplan.Node {
 	expr := chplan.Expr(&chplan.ColumnRef{Name: "Attributes"})
 	return []chplan.Node{
 		&chplan.Scan{Database: "db", Table: "t", UnionTables: []string{"a", "b"}, Columns: []string{"x"}},
+		&chplan.TimeSeriesScan{Table: "metrics", Selector: "up", Start: time.Unix(1, 0), End: time.Unix(2, 0)},
 		&chplan.Filter{Input: leaf, Predicate: &chplan.LitBool{V: true}},
 		&chplan.Project{Input: leaf, Projections: []chplan.Projection{{Expr: expr, Alias: "A"}}},
 		&chplan.Aggregate{
@@ -122,7 +123,7 @@ func TestCloneNodeExhaustive(t *testing.T) {
 	// Lock-step guard: every concrete planNode() implementer in chplan must
 	// appear here. When this count drifts, a Node type was added — extend
 	// allNodeKinds AND the CloneNode switch in clone.go.
-	const wantNodeTypes = 31
+	const wantNodeTypes = 32
 	if len(nodes) != wantNodeTypes {
 		t.Fatalf("expected %d Node types, listed %d — a Node type was added: "+
 			"extend allNodeKinds + CloneNode", wantNodeTypes, len(nodes))

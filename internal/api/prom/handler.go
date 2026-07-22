@@ -159,7 +159,14 @@ func (h *Handler) Mount(mux *http.ServeMux) {
 		// Rejections are not counted by QueryMiddleware (the inner
 		// handler never runs); they show up on
 		// cerberus.admit.rejected_total instead.
-		handler := promHeadersMiddleware(telemetry.QueryMiddleware("promql", panicEnvelope, hf))
+		var endpoint http.Handler = hf
+		if h.Schema.IsTimeSeries() {
+			endpoint = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				endpointCtx := chclient.WithTimeSeriesTableSetting(r.Context())
+				hf.ServeHTTP(w, r.WithContext(endpointCtx))
+			})
+		}
+		handler := promHeadersMiddleware(telemetry.QueryMiddleware("promql", panicEnvelope, endpoint))
 		mux.Handle(pattern, h.Limiter.Middleware(1, handler))
 	}
 	register("GET /api/v1/query", h.handleQuery)

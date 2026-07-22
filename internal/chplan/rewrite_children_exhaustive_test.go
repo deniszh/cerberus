@@ -78,6 +78,7 @@ func allNodeCases() []nodeExhaustivenessCase {
 	return []nodeExhaustivenessCase{
 		// --- genuine leaves ---
 		{"Scan", &Scan{Table: "t"}, true},
+		{"TimeSeriesScan", &TimeSeriesScan{Table: "metrics", Selector: "up", Start: now, End: now}, true},
 		{"OneRow", &OneRow{}, true},
 		{"StepGrid", &StepGrid{Start: now, End: now, Step: time.Minute}, true},
 
@@ -130,7 +131,7 @@ func allNodeCases() []nodeExhaustivenessCase {
 // implementations. Cross-checked against
 // `grep -rn 'planNode()' internal/chplan/*.go`. Bump this (and add a table
 // row + a RewriteChildren arm) when a new Node type lands.
-const expectedNodeTypeCount = 31
+const expectedNodeTypeCount = 32
 
 // TestRewriteChildren_TableCoversEveryNodeType is the count guard. If a new
 // Node type is added without a corresponding allNodeCases() row, the

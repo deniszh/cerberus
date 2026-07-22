@@ -521,6 +521,18 @@
     },
     {
       "head": "promql",
+      "site": "internal/promql/lower.go:Lower#bf2fb4ce",
+      "message": "promql: native TimeSeries source requires query evaluation time context (use LowerAt)",
+      "class": ""
+    },
+    {
+      "head": "promql",
+      "site": "internal/promql/lower.go:LowerMetadataRange#00616373",
+      "message": "promql: native TimeSeries metadata requires a bounded time range",
+      "class": ""
+    },
+    {
+      "head": "promql",
       "site": "internal/promql/lower.go:buildAggFunc#54d1c35e",
       "message": "promql: aggregation %s does not take a parameter",
       "class": "internal",
@@ -952,6 +964,18 @@
       "message": "promql: vector() expects 1 argument, got %d",
       "class": "internal",
       "rationale": "parser-enforced arity: vector() is pinned at one argument"
+    },
+    {
+      "head": "promql",
+      "site": "internal/promql/time_series.go:lowerTimeSeriesVectorSelector#33c3c8c4",
+      "message": "promql: incomplete native TimeSeries source configuration",
+      "class": ""
+    },
+    {
+      "head": "promql",
+      "site": "internal/promql/time_series_bounds.go:withTimeSeriesBounds#bf2fb4ce",
+      "message": "promql: native TimeSeries source requires query evaluation time context (use LowerAt)",
+      "class": ""
     },
     {
       "head": "promql",

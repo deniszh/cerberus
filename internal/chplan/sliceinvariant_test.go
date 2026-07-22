@@ -35,7 +35,7 @@ func TestIsSliceInvariant_RegisteredKinds(t *testing.T) {
 // TestIsSliceInvariant_UnregisteredKinds asserts every node kind NOT in the
 // phase-1 set returns false — the default-deny posture. This list is the
 // complement of the registered set over allNodeKinds (defined in
-// clone_test.go); together they cover all 31 node kinds, so adding a node
+// clone_test.go); together they cover all 32 node kinds, so adding a node
 // type without a deliberate registry decision fails the count guard below.
 func TestIsSliceInvariant_UnregisteredKinds(t *testing.T) {
 	t.Parallel()
@@ -65,7 +65,7 @@ func TestIsSliceInvariant_UnregisteredKinds(t *testing.T) {
 		}
 	}
 
-	// 31 total node kinds, 10 registered → 21 must be default-denied. If this
+	// 32 total node kinds, 10 registered → 22 must be default-denied. If this
 	// drifts, a node kind was added: decide explicitly whether it is
 	// slice-invariant (extend sliceInvariantKinds + the registered set here)
 	// or not (it falls into the default-deny count).
@@ -85,7 +85,7 @@ func TestIsSliceInvariant_UnregisteredKinds(t *testing.T) {
 	// default-denied. RangeWindowResample (a re-gridding range node) and
 	// SearchTraceLimit (a per-trace cap) are likewise default-denied — neither
 	// is a simple sliced row stream.
-	const wantUnregistered = 31 - 10
+	const wantUnregistered = 32 - 10
 	if unregisteredSeen != wantUnregistered {
 		t.Fatalf("expected %d default-denied node kinds, saw %d — a node kind was added; "+
 			"make an explicit slice-invariance decision", wantUnregistered, unregisteredSeen)

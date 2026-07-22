@@ -107,6 +107,14 @@ If your column layout differs from the exporter defaults, point cerberus at
 it with `CERBERUS_SCHEMA_*` overrides — see the
 [configuration reference](docs/configuration.md#schema-overrides-and-prometheus-resource-labels).
 
+**Native TimeSeries metrics.** As an alternative, ClickHouse 25.10+
+deployments can set `CERBERUS_METRICS_SOURCE=timeseries` and
+`CERBERUS_SCHEMA_METRICS_TIMESERIES_TABLE=<table>`. Cerberus reads that
+operator-managed `TimeSeries` table for PromQL; Loki and Tempo keep using the
+OTel logs and traces tables. This mode is self-managed only; ClickHouse Cloud
+does not support the engine. See
+[`docs/native-clickhouse.md`](docs/native-clickhouse.md).
+
 Each query takes one path: the head parses its language and lowers it to a
 shared plan, a small optimizer rewrites that plan, and cerberus emits
 parameterised ClickHouse SQL and streams the result back in the upstream

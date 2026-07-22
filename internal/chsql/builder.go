@@ -210,6 +210,11 @@ func (b *Builder) DateTime64Lit(t time.Time) {
 	b.sb.WriteString("', 9)")
 }
 
+// DateTime64 returns the DateTime64(9) literal form as a composable Frag.
+func DateTime64(t time.Time) Frag {
+	return func(b *Builder) { b.DateTime64Lit(t) }
+}
+
 // Lambda appends "(<p1>, <p2>, ...) -> " and runs body() to write the
 // lambda body. CH lambdas are bare (no `function` keyword); used by
 // mapFilter, arrayMap, arrayFilter, etc. Args bound inside body land
@@ -1013,6 +1018,15 @@ func (b *Builder) exprFieldAccess(f *chplan.FieldAccess) error {
 // Where renders into the WHERE clause with its args at the WHERE
 // position in the args slice.
 type Frag func(b *Builder)
+
+// DescribeTable builds a DESCRIBE TABLE statement for a typed table or table
+// function source.
+func DescribeTable(source Frag) (string, []any) {
+	b := NewBuilder()
+	ddlToken("DESCRIBE TABLE ")(b)
+	source(b)
+	return b.Build()
+}
 
 // Col returns a Frag that emits a backtick-quoted column identifier.
 // Equivalent to b.Ident(name) but usable as a QueryBuilder slot.

@@ -280,6 +280,24 @@ func boundMetadataWindow(start, end time.Time) (time.Time, time.Time) {
 	return start, end
 }
 
+func (h *Handler) boundMetadataWindow(start, end time.Time) (time.Time, time.Time) {
+	if !h.Schema.IsTimeSeries() {
+		return boundMetadataWindow(start, end)
+	}
+	// Native tables are operator-managed with a TTL cerberus can't see, so an
+	// omitted bound would otherwise scan full history (timeSeriesSelector over
+	// [epoch, now]). Cap it to the configured discovery lookback instead — a
+	// windowless probe scans [end-lookback, end] rather than the whole table.
+	// A user-supplied bound is honored verbatim.
+	if end.IsZero() {
+		end = time.Now().UTC()
+	}
+	if start.IsZero() {
+		start = end.Add(-h.Schema.DiscoveryLookback())
+	}
+	return start, end
+}
+
 func (h *Handler) handleLabels(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		writeError(w, http.StatusBadRequest, ErrBadData, err)
@@ -297,7 +315,7 @@ func (h *Handler) handleLabels(w http.ResponseWriter, r *http.Request) {
 	// proj_series projection via the aggregate-only HAVING bound. A
 	// user-supplied finite [start,end] keeps the exact WHERE-bounded scan.
 	nowAnchored := endT.IsZero()
-	startT, endT = boundMetadataWindow(startT, endT)
+	startT, endT = h.boundMetadataWindow(startT, endT)
 
 	var names []string
 	if len(matchers) == 0 {
@@ -369,7 +387,7 @@ func (h *Handler) handleLabelValues(w http.ResponseWriter, r *http.Request) {
 	// [start, now], since samples are never future-dated). A user-supplied
 	// finite end stays on the exact WHERE-bounded scan.
 	nowAnchored := endT.IsZero()
-	startT, endT = boundMetadataWindow(startT, endT)
+	startT, endT = h.boundMetadataWindow(startT, endT)
 
 	var values []string
 	if len(matchers) == 0 {
@@ -423,7 +441,7 @@ func (h *Handler) handleMetadata(w http.ResponseWriter, r *http.Request) {
 	// over every partition on every call. Bound it to the same default
 	// retention-horizon window the discovery handlers use so the per-table
 	// metadata fan-out partition-prunes too.
-	startT, endT := boundMetadataWindow(time.Time{}, time.Time{})
+	startT, endT := h.boundMetadataWindow(time.Time{}, time.Time{})
 	// /api/v1/metadata supplies no explicit end, so its window always ends
 	// "now" — the now-anchored case that routes onto proj_metric_metadata via
 	// the aggregate-only HAVING bound (see metricMetaSQL).
@@ -439,7 +457,10 @@ func (h *Handler) handleMetadata(w http.ResponseWriter, r *http.Request) {
 	// underscored form expected by `/api/v1/label/__name__/values`.
 	grouped := make(map[string][]MetricMetaEntry, len(rows))
 	for _, row := range rows {
-		name := format.OTelToPromMetric(row.Name)
+		name := row.Name
+		if !h.Schema.IsTimeSeries() {
+			name = format.OTelToPromMetric(row.Name)
+		}
 		grouped[name] = append(grouped[name], MetricMetaEntry{
 			Type: row.Type,
 			Help: row.Description,
@@ -475,6 +496,9 @@ type metricMetaSpec struct {
 }
 
 func (h *Handler) fetchMetricMeta(ctx context.Context, metricName string, start, end time.Time, nowAnchored bool) ([]chclient.MetricMetaRow, error) {
+	if h.Schema.IsTimeSeries() {
+		return h.fetchTimeSeriesMetricMeta(ctx, metricName)
+	}
 	monotonic, nonMonotonic := true, false
 	specs := []metricMetaSpec{
 		{table: h.Schema.GaugeTable, kind: "gauge"},
@@ -509,6 +533,24 @@ func (h *Handler) fetchMetricMeta(ctx context.Context, metricName string, start,
 		out = append(out, rows...)
 	}
 	return out, nil
+}
+
+func (h *Handler) fetchTimeSeriesMetricMeta(ctx context.Context, metricName string) ([]chclient.MetricMetaRow, error) {
+	nameCol := "metric_family_name"
+	q := chsql.NewQuery().
+		Select(chsql.Col(nameCol), chsql.Call("any", chsql.Col("help")), chsql.Call("any", chsql.Col("unit")), chsql.Cast(chsql.Col("type"), "String")).
+		From(chsql.Call("timeSeriesMetrics", chsql.Col(h.Schema.TimeSeriesTable))).
+		GroupBy(chsql.Col(nameCol), chsql.Col("type")).
+		OrderBy(chsql.Col(nameCol), false)
+	if metricName != "" {
+		q.Where(chsql.Eq(chsql.Col(nameCol), chsql.Lit(metricName)))
+	}
+	sql, args := q.Build()
+	rows, err := h.Client.QueryMetricMeta(ctx, sql, "", args...)
+	if err != nil {
+		return nil, &apiError{Kind: ErrInternal, Err: err, Status: http.StatusBadGateway}
+	}
+	return rows, nil
 }
 
 // metricMetaSQL builds the per-table metadata SQL. The result columns are
@@ -677,7 +719,7 @@ func (h *Handler) handleSeries(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, ErrBadData, err)
 		return
 	}
-	startT, endT = boundMetadataWindow(startT, endT)
+	startT, endT = h.boundMetadataWindow(startT, endT)
 
 	// Two-layer matcher fan-out — `expandUnderscoredMetricNameMatcher`
 	// (dotted-storage candidates) nested inside `expandBareHistogramMatcher`
@@ -691,7 +733,7 @@ func (h *Handler) handleSeries(w http.ResponseWriter, r *http.Request) {
 	// dedup below folds into distinct label sets — same series returned,
 	// N round-trips → 1. Pathologically broad probes chunk into ⌈N/K⌉
 	// bounded queries (still ≪ N); see fetchSeries.
-	variants := expandSeriesMatchers(h.parser, matchers, h.Schema.HistogramTable)
+	variants := h.matcherVariants(matchers)
 	sets, err := h.fetchSeries(r.Context(), variants, startT, endT)
 	if err != nil {
 		h.respondError(w, err)
@@ -729,6 +771,9 @@ func (h *Handler) handleSeries(w http.ResponseWriter, r *http.Request) {
 // grammar forbids in identifier position; without the rewrite, panels
 // doing `sum by (service_name)` silently produce empty matrices.
 func (h *Handler) fetchLabelNames(ctx context.Context, start, end time.Time, nowAnchored bool) ([]string, error) {
+	if h.Schema.IsTimeSeries() {
+		return h.fetchLabelNamesMatched(ctx, []string{`{__name__=~".+"}`}, start, end)
+	}
 	sql := h.unionLabelNamesSQL(start, end, nowAnchored)
 	names, err := timeCH(ctx, func() ([]string, error) {
 		return h.Client.QueryStrings(ctx, sql)
@@ -783,6 +828,9 @@ func (h *Handler) fetchResourceLabelNames(ctx context.Context, start, end time.T
 }
 
 func (h *Handler) fetchLabelValues(ctx context.Context, name string, start, end time.Time, nowAnchored bool) ([]string, error) {
+	if h.Schema.IsTimeSeries() {
+		return h.fetchLabelValuesMatched(ctx, name, []string{`{__name__=~".+"}`}, start, end)
+	}
 	if name == model.MetricNameLabel {
 		return h.fetchMetricNameValues(ctx, start, end, nowAnchored)
 	}
@@ -932,7 +980,7 @@ func (h *Handler) fetchLabelNamesMatched(ctx context.Context, matchers []string,
 	// (⌈N/K⌉ for a pathologically broad probe), same distinct key set the
 	// per-arm loop collected. start/end bound the closed metadata window
 	// each variant scans (zero = whole table).
-	variants := expandSeriesMatchers(h.parser, matchers, h.Schema.HistogramTable)
+	variants := h.matcherVariants(matchers)
 	keys, err := h.labelKeysForMatchers(ctx, variants, start, end)
 	if err != nil {
 		return nil, err
@@ -960,7 +1008,7 @@ func (h *Handler) fetchLabelValuesMatched(ctx context.Context, name string, matc
 	// of the shared scan; the per-name value projection (the `__name__` /
 	// single-candidate / multi-candidate shapes) runs once over that union
 	// — N round-trips → 1 (⌈N/K⌉ for a pathologically broad probe).
-	variants := expandSeriesMatchers(h.parser, matchers, h.Schema.HistogramTable)
+	variants := h.matcherVariants(matchers)
 	vals, err := h.labelValuesForMatchers(ctx, name, variants, start, end)
 	if err != nil {
 		return nil, err
@@ -975,7 +1023,7 @@ func (h *Handler) fetchLabelValuesMatched(ctx context.Context, name string, matc
 	for v := range seen {
 		out = append(out, v)
 	}
-	if name == model.MetricNameLabel {
+	if name == model.MetricNameLabel && !h.Schema.IsTimeSeries() {
 		// The matcher subquery projects the STORED MetricName, which may
 		// be OTel-dotted (`k8s.node.cpu.usage`) — the selector lowering's
 		// candidate fan-out matches those rows from an underscored-alias
@@ -1104,6 +1152,9 @@ func (h *Handler) labelValueCombine(name string) func([]chsql.Frag) (string, []a
 	}
 	attrsCol := h.Schema.AttributesColumn
 	candidates := labelValueCandidates(name)
+	if h.Schema.IsTimeSeries() {
+		candidates = []string{name}
+	}
 	if len(candidates) == 1 {
 		// Single candidate (the typical `job` / `instance` shape): the
 		// value projection runs directly over the combined matched-row
@@ -1185,6 +1236,13 @@ func expandSeriesMatchers(parser promparser.Parser, matchers []string, histogram
 		}
 	}
 	return out
+}
+
+func (h *Handler) matcherVariants(matchers []string) []string {
+	if h.Schema.IsTimeSeries() {
+		return append([]string(nil), matchers...)
+	}
+	return expandSeriesMatchers(h.parser, matchers, h.Schema.HistogramTable)
 }
 
 // fetchSeries lowers every matcher variant to a Sample-projecting

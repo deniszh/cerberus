@@ -81,6 +81,13 @@ func lowerHistogramValueFn(c *parser.Call, s schema.Metrics, ctx lowerCtx) (chpl
 	}
 
 	arg := unwrapParens(c.Args[vecIdx])
+	if s.IsTimeSeries() {
+		inner, err := lower(c.Args[vecIdx], s, ctx)
+		if err != nil {
+			return nil, err
+		}
+		return &chplan.Filter{Input: inner, Predicate: &chplan.LitBool{V: false}}, nil
+	}
 	vs, ok := arg.(*parser.VectorSelector)
 	if !ok {
 		// Float pipelines (aggregations, arithmetic, vector(), …)

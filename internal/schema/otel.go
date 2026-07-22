@@ -15,6 +15,19 @@ import "time"
 // package both look up names by struct field rather than by string
 // constants scattered through the codebase.
 type Metrics struct {
+	// Source selects the physical ClickHouse metrics layout.
+	Source MetricsSource
+	// TimeSeriesTable names an operator-provisioned ClickHouse TimeSeries
+	// table when Source is MetricsSourceTimeSeries.
+	TimeSeriesTable string
+	// TimeSeriesDiscoveryLookback bounds the default time window that
+	// windowless metadata/discovery queries (/series, /labels,
+	// /label/*/values with no start/end) scan in native TimeSeries mode.
+	// Native tables carry an operator-managed TTL cerberus can't see, so
+	// rather than scanning full history this caps the default probe to a
+	// recent window. Zero falls back to DefaultTimeSeriesDiscoveryLookback.
+	TimeSeriesDiscoveryLookback time.Duration
+
 	// GaugeTable is the table holding gauge metrics.
 	GaugeTable string
 	// SumTable is the table holding sum / counter metrics.
@@ -313,6 +326,7 @@ func defaultOTelRollups() []Rollup {
 // templates verbatim.
 func DefaultOTelMetrics() Metrics {
 	return Metrics{
+		Source:                       MetricsSourceOTel,
 		GaugeTable:                   "otel_metrics_gauge",
 		SumTable:                     "otel_metrics_sum",
 		HistogramTable:               "otel_metrics_histogram",
@@ -359,6 +373,49 @@ func DefaultOTelMetrics() Metrics {
 		ExpHistogramSuffix:         "_exp_hist",
 		MetricsRollups:             defaultOTelRollups(),
 	}
+}
+
+// MetricsSource identifies the physical metrics layout read by Cerberus.
+type MetricsSource string
+
+const (
+	MetricsSourceOTel       MetricsSource = "otel"
+	MetricsSourceTimeSeries MetricsSource = "timeseries"
+)
+
+// DefaultTimeSeriesDiscoveryLookback is the default window that windowless
+// metadata/discovery queries scan in native TimeSeries mode when no explicit
+// per-source override is configured.
+const DefaultTimeSeriesDiscoveryLookback = 12 * time.Hour
+
+// DefaultTimeSeriesMetrics returns the canonical aliases used by the shared
+// PromQL pipeline for an operator-provisioned ClickHouse TimeSeries table.
+func DefaultTimeSeriesMetrics(table string) Metrics {
+	return Metrics{
+		Source:                      MetricsSourceTimeSeries,
+		TimeSeriesTable:             table,
+		TimeSeriesDiscoveryLookback: DefaultTimeSeriesDiscoveryLookback,
+		MetricNameColumn:            "MetricName",
+		AttributesColumn:            "Attributes",
+		TimestampColumn:             "TimeUnix",
+		ValueColumn:                 "Value",
+		MetricsRollups:              nil,
+		ExpHistogramSuffix:          "",
+	}
+}
+
+// IsTimeSeries reports whether metrics are read from ClickHouse's native
+// TimeSeries table engine rather than the OTel exporter tables.
+func (m Metrics) IsTimeSeries() bool { return m.Source == MetricsSourceTimeSeries }
+
+// DiscoveryLookback returns the configured windowless-metadata lookback,
+// falling back to DefaultTimeSeriesDiscoveryLookback when unset (<= 0) so a
+// hand-built Metrics never yields a zero-width discovery window.
+func (m Metrics) DiscoveryLookback() time.Duration {
+	if m.TimeSeriesDiscoveryLookback > 0 {
+		return m.TimeSeriesDiscoveryLookback
+	}
+	return DefaultTimeSeriesDiscoveryLookback
 }
 
 // IsExpHistogramMetric reports whether the given metric name should be

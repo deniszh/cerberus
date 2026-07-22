@@ -104,6 +104,8 @@ Two further env-var families shape ClickHouse interaction but are resolved by
 viper default and are documented in
 [` + "`observability.md`" + `](observability.md#schema-shape-overrides):
 
+- **Metrics source** - ` + "`CERBERUS_METRICS_SOURCE=otel|timeseries`" + `; native mode
+  requires ` + "`CERBERUS_SCHEMA_METRICS_TIMESERIES_TABLE`" + `.
 - **Schema-shape table-name overrides** - ` + "`CERBERUS_SCHEMA_METRICS_*_TABLE`" + `,
   ` + "`CERBERUS_SCHEMA_LOGS_TABLE`" + `, ` + "`CERBERUS_SCHEMA_TRACES_TABLE`" + ` - the table
   names cerberus reads when the ClickHouse layout deviates from the OTel-CH

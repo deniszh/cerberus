@@ -39,6 +39,10 @@ type evalAnchor struct {
 type lowerCtx struct {
 	start time.Time
 	end   time.Time
+	// timeSeriesStart/timeSeriesEnd are conservative request-wide sample
+	// bounds passed to ClickHouse's timeSeriesSelector table function.
+	timeSeriesStart time.Time
+	timeSeriesEnd   time.Time
 	// step is the query_range step duration. When > 0 the lowering is
 	// in "range mode" — synthetic-vector lowerings whose result would
 	// otherwise have no driving input (`time()`, `vector(scalar)`,

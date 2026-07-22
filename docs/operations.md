@@ -879,6 +879,39 @@ The practical contract for adopters:
   existing stock table is an operator-driven migration (create the new
   table, backfill), not something cerberus does silently.
 
+### Native TimeSeries metrics source
+
+Set both variables to replace the five OTel metrics tables with one native
+ClickHouse `TimeSeries` table:
+
+```text
+CERBERUS_METRICS_SOURCE=timeseries
+CERBERUS_SCHEMA_METRICS_TIMESERIES_TABLE=prometheus
+```
+
+This mode requires ClickHouse 25.10+. Cerberus enables
+`allow_experimental_time_series_table` per Prometheus request and uses
+`timeSeriesSelector`, `timeSeriesTags`, and `timeSeriesMetrics`; it never calls
+ClickHouse's `prometheusQuery` evaluator. The table is operator-owned:
+`CERBERUS_AUTO_CREATE_SCHEMA=true` still creates OTel logs and traces tables
+but does not create or alter native metrics storage. ClickHouse Cloud does not
+support this experimental engine.
+
+The startup requirements check verifies the engine and its three targets.
+Only the default `tags` map layout is supported; a non-empty
+`tags_to_columns` layout is rejected because mapped labels are absent from that
+map. Resource-attribute promotion is OTel-specific and does not apply. Native
+metadata comes from the metrics target; exemplar queries return an empty
+success because the engine exposes no exemplar target.
+
+Because the native table's TTL is operator-managed and opaque to cerberus,
+windowless discovery queries (`/series`, `/labels`, `/label/*/values` with no
+`start`/`end`, as Grafana's label browser issues) are capped to a recent
+window instead of scanning full history. The default is 12h; override it with
+`CERBERUS_SCHEMA_METRICS_TIMESERIES_DISCOVERY_LOOKBACK=<duration>` (must be
+> 0). A request that supplies an explicit `start`/`end` is honored verbatim
+and is unaffected by this cap.
+
 ### Metric name → table resolution
 
 OTel-CH stores metrics in five tables by instrument type

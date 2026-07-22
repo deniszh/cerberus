@@ -7,6 +7,7 @@ import (
 	"github.com/tsouza/cerberus/internal/chclient"
 	"github.com/tsouza/cerberus/internal/config"
 	"github.com/tsouza/cerberus/internal/schema"
+	"github.com/tsouza/cerberus/internal/schema/ddl"
 )
 
 // TestBootstrapClickHouseConfig pins that the bootstrap connection rebinds to
@@ -84,6 +85,13 @@ func TestSchemaApplyConfig_TableNamesThreaded(t *testing.T) {
 	}
 	if got.Tables.Traces != "my_spans" {
 		t.Errorf("traces table = %q; want my_spans", got.Tables.Traces)
+	}
+}
+
+func TestAutoCreateSignals_TimeSeriesLeavesMetricsOperatorOwned(t *testing.T) {
+	got := autoCreateSignals(schema.DefaultTimeSeriesMetrics("prometheus"))
+	if len(got) != 2 || got[0] != ddl.Logs || got[1] != ddl.Traces {
+		t.Fatalf("signals = %v; want logs and traces", got)
 	}
 }
 

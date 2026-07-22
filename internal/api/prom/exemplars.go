@@ -108,6 +108,10 @@ func (h *Handler) handleQueryExemplars(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, ErrBadData, err)
 		return
 	}
+	if h.Schema.IsTimeSeries() {
+		writeJSON(w, http.StatusOK, Response{Status: "success", Data: []ExemplarSeries{}})
+		return
+	}
 
 	metricName := exemplarMetricName(vs.LabelMatchers)
 	if metricName == "" {

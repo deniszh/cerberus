@@ -5,12 +5,22 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Env var names recognised by the FromEnv factories. Listed as exported
 // constants so docs / tests can reference them without re-typing the
 // string and risking drift.
 const (
+	// EnvMetricsSource selects the metrics layout: "otel" or "timeseries".
+	EnvMetricsSource = "CERBERUS_METRICS_SOURCE"
+	// EnvMetricsTimeSeriesTable names the native ClickHouse TimeSeries table.
+	EnvMetricsTimeSeriesTable = "CERBERUS_SCHEMA_METRICS_TIMESERIES_TABLE"
+	// EnvMetricsTimeSeriesDiscoveryLookback overrides the default time window
+	// that windowless metadata/discovery queries scan in native TimeSeries
+	// mode (Metrics.TimeSeriesDiscoveryLookback). Accepts a Go duration
+	// (e.g. "6h", "30m"); unset falls back to DefaultTimeSeriesDiscoveryLookback.
+	EnvMetricsTimeSeriesDiscoveryLookback = "CERBERUS_SCHEMA_METRICS_TIMESERIES_DISCOVERY_LOOKBACK"
 	// EnvMetricsGaugeTable overrides Metrics.GaugeTable.
 	EnvMetricsGaugeTable = "CERBERUS_SCHEMA_METRICS_GAUGE_TABLE"
 	// EnvMetricsSumTable overrides Metrics.SumTable.
@@ -36,6 +46,50 @@ const (
 	// Populates Metrics.PromResourceLabels.
 	EnvPromResourceLabels = "CERBERUS_PROM_RESOURCE_LABELS"
 )
+
+// DefaultMetricsFromEnv resolves the configured metrics source. OTel remains
+// the default; native TimeSeries mode requires an explicit table name.
+func DefaultMetricsFromEnv() (Metrics, error) {
+	switch MetricsSource(strings.ToLower(strings.TrimSpace(os.Getenv(EnvMetricsSource)))) {
+	case "", MetricsSourceOTel:
+		return DefaultOTelMetricsFromEnv(), nil
+	case MetricsSourceTimeSeries:
+		table := strings.TrimSpace(os.Getenv(EnvMetricsTimeSeriesTable))
+		if table == "" {
+			return Metrics{}, fmt.Errorf("%s: required when %s=timeseries", EnvMetricsTimeSeriesTable, EnvMetricsSource)
+		}
+		m := DefaultTimeSeriesMetrics(table)
+		lookback, err := timeSeriesDiscoveryLookbackFromEnv()
+		if err != nil {
+			return Metrics{}, err
+		}
+		if lookback > 0 {
+			m.TimeSeriesDiscoveryLookback = lookback
+		}
+		return m, nil
+	default:
+		return Metrics{}, fmt.Errorf("%s: must be otel or timeseries", EnvMetricsSource)
+	}
+}
+
+// timeSeriesDiscoveryLookbackFromEnv parses the optional discovery-lookback
+// override. An unset/whitespace-only value returns 0 so the caller keeps the
+// default; a non-positive or unparseable value is a startup error, mirroring
+// the config package's "must be > 0" duration validation.
+func timeSeriesDiscoveryLookbackFromEnv() (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv(EnvMetricsTimeSeriesDiscoveryLookback))
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", EnvMetricsTimeSeriesDiscoveryLookback, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("%s: must be > 0, got %s", EnvMetricsTimeSeriesDiscoveryLookback, d)
+	}
+	return d, nil
+}
 
 // traceIDTsSuffix is the fixed suffix the OTel-CH exporter's DDL template
 // appends to the spans table name for the trace-id→timestamp lookup table

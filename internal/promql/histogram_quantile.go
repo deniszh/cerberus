@@ -129,6 +129,9 @@ func lowerHistogramQuantile(c *parser.Call, s schema.Metrics, ctx lowerCtx) (chp
 		}
 		phi.expr = expr
 	}
+	if s.IsTimeSeries() {
+		return lowerTimeSeriesHistogramQuantile(c.Args[1], phi, s, ctx)
+	}
 
 	// Recognise the canonical Prom idiom — `sum [by/without](rate(...))`
 	// — and dispatch to the aggregated-input path. The walker only accepts

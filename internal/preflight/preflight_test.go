@@ -40,9 +40,12 @@ type stubQuerier struct {
 	Version    string
 	VersionErr error
 
-	Columns      map[string][]chclient.NameTypePair
-	ColumnsErr   error
-	NoVersionRow bool
+	Columns           map[string][]chclient.NameTypePair
+	Tables            map[string][]chclient.NameTypePair
+	Targets           map[string][]chclient.NameTypePair
+	ColumnsErr        error
+	NoVersionRow      bool
+	NativeSettingSeen bool
 }
 
 func (s *stubQuerier) QueryStrings(_ context.Context, _ string, _ ...any) ([]string, error) {
@@ -55,9 +58,20 @@ func (s *stubQuerier) QueryStrings(_ context.Context, _ string, _ ...any) ([]str
 	return []string{s.Version}, nil
 }
 
-func (s *stubQuerier) QueryNameTypePairs(_ context.Context, _ string, args ...any) ([]chclient.NameTypePair, error) {
+func (s *stubQuerier) QueryNameTypePairs(ctx context.Context, sql string, args ...any) ([]chclient.NameTypePair, error) {
 	if s.ColumnsErr != nil {
 		return nil, s.ColumnsErr
+	}
+	if strings.HasPrefix(sql, "DESCRIBE TABLE ") {
+		if settings := chclient.QuerySettingsFromContext(ctx); settings[chclient.SettingExperimentalTimeSeriesTable] == 1 {
+			s.NativeSettingSeen = true
+		}
+		for name, rows := range s.Targets {
+			if strings.Contains(sql, name+"(") {
+				return rows, nil
+			}
+		}
+		return nil, errors.New("stub: unknown TimeSeries target")
 	}
 	// The introspection SQL binds (database, table); the table name is the
 	// second positional arg. Dispatch the stubbed columns on it.
@@ -65,6 +79,9 @@ func (s *stubQuerier) QueryNameTypePairs(_ context.Context, _ string, args ...an
 		return nil, errors.New("stub: expected (database, table) args")
 	}
 	table, _ := args[1].(string)
+	if strings.Contains(sql, "`system`.`tables`") {
+		return s.Tables[table], nil
+	}
 	return s.Columns[table], nil
 }
 
@@ -135,6 +152,59 @@ func healthyColumns() map[string][]chclient.NameTypePair {
 	}, attr(tr.AttributesColumn, tr.ResourceAttributesColumn, tr.ScopeAttributesColumn)...)
 
 	return out
+}
+
+func healthyTimeSeriesQuerier() *stubQuerier {
+	col := func(name, typ string) chclient.NameTypePair { return chclient.NameTypePair{Name: name, Type: typ} }
+	return &stubQuerier{
+		Version: "25.10.1",
+		Columns: healthyColumns(),
+		Tables: map[string][]chclient.NameTypePair{
+			"prometheus": {{Name: "TimeSeries", Type: "CREATE TABLE prometheus ENGINE = TimeSeries"}},
+		},
+		Targets: map[string][]chclient.NameTypePair{
+			"timeSeriesSamples": {
+				col("id", "UUID"), col("timestamp", "DateTime64(3)"), col("value", "Float64"),
+			},
+			"timeSeriesTags": {
+				col("id", "UUID"), col("metric_name", "LowCardinality(String)"), col("tags", "Map(String, String)"),
+				col("min_time", "Nullable(DateTime64(3))"), col("max_time", "Nullable(DateTime64(3))"),
+			},
+			"timeSeriesMetrics": {
+				col("metric_family_name", "String"), col("type", "LowCardinality(String)"), col("unit", "String"), col("help", "String"),
+			},
+		},
+	}
+}
+
+func TestRun_TimeSeriesSchema(t *testing.T) {
+	q := healthyTimeSeriesQuerier()
+	res := Run(context.Background(), q, Requirements{
+		Database: "default",
+		Metrics:  schema.DefaultTimeSeriesMetrics("prometheus"),
+		Logs:     schema.DefaultOTelLogs(),
+		Traces:   schema.DefaultOTelTraces(),
+	})
+	if res.Fatal != nil || len(res.AbsentTables) != 0 {
+		t.Fatalf("Run: %+v", res)
+	}
+	if !q.NativeSettingSeen {
+		t.Fatal("TimeSeries target introspection did not carry the experimental setting")
+	}
+}
+
+func TestRun_TimeSeriesRejectsTagsToColumns(t *testing.T) {
+	q := healthyTimeSeriesQuerier()
+	q.Targets["timeSeriesTags"] = append(q.Targets["timeSeriesTags"], chclient.NameTypePair{Name: "job", Type: "String"})
+	res := Run(context.Background(), q, Requirements{
+		Database: "default",
+		Metrics:  schema.DefaultTimeSeriesMetrics("prometheus"),
+		Logs:     schema.DefaultOTelLogs(),
+		Traces:   schema.DefaultOTelTraces(),
+	})
+	if res.Fatal == nil || !strings.Contains(res.Fatal.Error(), "mapped tag column job") {
+		t.Fatalf("Fatal = %v", res.Fatal)
+	}
 }
 
 // defaultReq is the active-config requirement for the default OTel schema.

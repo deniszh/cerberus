@@ -56,6 +56,11 @@ func printNode(b *strings.Builder, n chplan.Node, depth int) {
 		} else {
 			fmt.Fprintf(b, "%sScan(%s, columns=[%s])\n", indent, tbl, strings.Join(v.Columns, ", "))
 		}
+	case *chplan.TimeSeriesScan:
+		fmt.Fprintf(b, "%sTimeSeriesScan(%s, selector=%q, start=%s, end=%s)\n",
+			indent, v.Table, v.Selector,
+			v.Start.UTC().Format("2006-01-02T15:04:05.000000000Z"),
+			v.End.UTC().Format("2006-01-02T15:04:05.000000000Z"))
 	case *chplan.OneRow:
 		fmt.Fprintf(b, "%sOneRow\n", indent)
 		_ = v

@@ -100,15 +100,15 @@ time=2026-05-13T10:14:01.000Z level=INFO msg="cerberus starting" version=v1.0.0 
 
 ## Schema-shape overrides
 
-Cerberus reads the OpenTelemetry ClickHouse Exporter layout by default
-(table names + column names mirror the upstream
-`clickhouseexporter` DDL — see [`docs/upstream-forks.md`](upstream-forks.md)).
-Deployments with a customised CH layout — renamed tables, sharded
-clusters, alternate database conventions — override the table names via
-env vars at startup; nothing rebuild-related is required.
+Cerberus reads the OpenTelemetry ClickHouse Exporter layout by default.
+Set `CERBERUS_METRICS_SOURCE=timeseries` to read metrics from one
+operator-provisioned ClickHouse `TimeSeries` table instead; logs and traces
+continue to use the OTel tables.
 
 | Variable                                      | Default                              | Effect                                             |
 | --------------------------------------------- | ------------------------------------ | -------------------------------------------------- |
+| `CERBERUS_METRICS_SOURCE`                     | `otel`                               | Metrics layout: `otel` or `timeseries`.            |
+| `CERBERUS_SCHEMA_METRICS_TIMESERIES_TABLE`    | (none)                               | Required table name for `timeseries`.              |
 | `CERBERUS_SCHEMA_METRICS_GAUGE_TABLE`         | `otel_metrics_gauge`                 | Gauge-metrics table name.                          |
 | `CERBERUS_SCHEMA_METRICS_SUM_TABLE`           | `otel_metrics_sum`                   | Sum / counter metrics table name.                  |
 | `CERBERUS_SCHEMA_METRICS_HISTOGRAM_TABLE`     | `otel_metrics_histogram`             | Classic histogram metrics table name.              |
@@ -117,16 +117,29 @@ env vars at startup; nothing rebuild-related is required.
 | `CERBERUS_SCHEMA_LOGS_TABLE`                  | `otel_logs`                          | Logs table name read by the Loki API.              |
 | `CERBERUS_SCHEMA_TRACES_TABLE`                | `otel_traces`                        | Spans table name read by the Tempo API.            |
 
-One related opt-in knob is a boolean rather than a table-name override:
+Two related knobs are not table-name overrides — a boolean and a duration:
 
-| Variable                           | Default | Effect                                                                                                                                                                                                                                                                          |
-| ---------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CERBERUS_SCHEMA_TRACES_TS_LOOKUP` | `false` | When truthy, the Tempo trace-by-ID path window-prunes the spans scan through the OTel-CH `<spans>_trace_id_ts` lookup MV. Enable only after confirming that MV is populated; the lookup-table name derives from the (possibly overridden) spans table as `<spans>_trace_id_ts`. |
+| Variable                                                | Default | Effect                                                                                                                                                                                                                                                                          |
+| ------------------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CERBERUS_SCHEMA_TRACES_TS_LOOKUP`                      | `false` | When truthy, the Tempo trace-by-ID path window-prunes the spans scan through the OTel-CH `<spans>_trace_id_ts` lookup MV. Enable only after confirming that MV is populated; the lookup-table name derives from the (possibly overridden) spans table as `<spans>_trace_id_ts`. |
+| `CERBERUS_SCHEMA_METRICS_TIMESERIES_DISCOVERY_LOOKBACK` | `12h`   | In `timeseries` mode, the window a windowless metadata/discovery query (`/series`, `/labels`, `/label/*/values` with no `start`/`end`) scans, instead of the operator-managed table's full history. Go duration, must be > 0. Ignored for `otel`.                               |
 
 The active ClickHouse **database** is set by `CERBERUS_CH_DATABASE`
 (default `otel`) — that single knob covers both the connection's
 default schema and the database the auto-create DDL targets, so no
 separate `CERBERUS_SCHEMA_DATABASE` is required.
+
+Native TimeSeries mode requires ClickHouse 25.10 or newer and sends
+`allow_experimental_time_series_table=1` per Prometheus request. Cerberus does
+not create or migrate this table. The default `tags` map is required;
+`tags_to_columns` layouts fail startup preflight. Prometheus metadata is read
+from the TimeSeries metrics target, while exemplars return an empty success
+because the engine has no exemplar target. A windowless metadata/discovery
+query (`/series`, `/labels`, `/label/*/values` with no `start`/`end` — the
+Grafana browser probes) scans only the last
+`CERBERUS_SCHEMA_METRICS_TIMESERIES_DISCOVERY_LOOKBACK` (default `12h`) rather
+than the operator-managed table's full history; widen it if a probe must see
+labels that only appear on older series.
 
 Whitespace-only values (e.g. an empty `""` or a value with stray
 newlines) are treated as unset and fall back to the default. Non-empty

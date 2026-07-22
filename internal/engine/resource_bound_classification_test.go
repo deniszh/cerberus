@@ -39,6 +39,7 @@ var resourceBoundClassification = map[string]struct {
 }{
 	// Leaf + structurally-bounded shapes.
 	"Scan":             {boundGated, "axis 1: leaf scan bounded by the request time window; instant windowed leaves fail-close via requireInstantScanBound"},
+	"TimeSeriesScan":   {boundGated, "axis 1: timeSeriesSelector receives explicit inclusive request bounds"},
 	"Filter":           {boundStructural, "≤ input rows; the scan-time predicate it carries bounds the leaf below"},
 	"Project":          {boundStructural, "1:1 row map"},
 	"OneRow":           {boundStructural, "exactly one row"},

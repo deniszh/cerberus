@@ -78,6 +78,40 @@ func (e *emitter) emitScan(s *chplan.Scan) error {
 	return nil
 }
 
+// emitTimeSeriesScan resolves labels to series IDs with ClickHouse's native
+// selector function, joins the labels back, and exposes Cerberus's canonical
+// four-column metric row.
+func (e *emitter) emitTimeSeriesScan(s *chplan.TimeSeriesScan) error {
+	if s.Table == "" || s.Selector == "" || s.Start.IsZero() || s.End.IsZero() {
+		return fmt.Errorf("chsql: incomplete TimeSeriesScan")
+	}
+	selectorRows := Call(
+		"timeSeriesSelector",
+		Col(s.Table), Lit(s.Selector), DateTime64(s.Start), DateTime64(s.End),
+	)
+	samples := As(selectorRows, "samples")
+	selectedIDs := NewQuery().
+		Select(Col("id")).
+		From(selectorRows)
+	tags := NewQuery().
+		Select(Col("id")).
+		SelectAs(Call("any", Col("metric_name")), "metric_name").
+		SelectAs(Call("any", Col("tags")), "tags").
+		From(Call("timeSeriesTags", Col(s.Table))).
+		Where(InSubquery(Col("id"), selectedIDs.Frag())).
+		GroupBy(Col("id"))
+
+	q := NewQuery().
+		SelectAs(Qual("series", "metric_name"), "MetricName").
+		SelectAs(Cast(Qual("series", "tags"), "Map(String, String)"), "Attributes").
+		SelectAs(Cast(Qual("samples", "timestamp"), "DateTime64(9)"), "TimeUnix").
+		SelectAs(Cast(Qual("samples", "value"), "Float64"), "Value").
+		From(samples).
+		Join(InnerJoin, As(tags.Frag(), "series"), Eq(Qual("samples", "id"), Qual("series", "id")))
+	e.emitSelect(q)
+	return nil
+}
+
 // validateScanShape enforces the mutual exclusion between Scan.Table and
 // Scan.UnionTables. Both empty is also rejected — the emitter has no
 // table to read from.

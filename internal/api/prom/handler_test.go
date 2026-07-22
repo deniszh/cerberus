@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ type stubQuerier struct {
 	exemplarRows []chclient.ExemplarRow
 	err          error
 	exemplarsErr error
+	lastCtx      context.Context
 	lastSQL      string
 	lastArgs     []any
 	// allSQL records every SQL statement issued through this stub, in
@@ -55,7 +57,8 @@ type metaCall struct {
 	args []any
 }
 
-func (s *stubQuerier) Query(_ context.Context, sql string, args ...any) ([]chclient.Sample, error) {
+func (s *stubQuerier) Query(ctx context.Context, sql string, args ...any) ([]chclient.Sample, error) {
+	s.lastCtx = ctx
 	s.lastSQL = sql
 	s.allSQL = append(s.allSQL, sql)
 	s.allArgs = append(s.allArgs, args)
@@ -214,6 +217,110 @@ func TestQuery_Vector(t *testing.T) {
 	}
 	if !foundUp {
 		t.Errorf("expected %q among bound args, got %v", "up", q.lastArgs)
+	}
+}
+
+func TestTimeSeriesQueryCarriesExperimentalSetting(t *testing.T) {
+	q := &stubQuerier{}
+	h := prom.New(q, schema.DefaultTimeSeriesMetrics("prometheus"), nil)
+	mux := http.NewServeMux()
+	h.Mount(mux)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/query?query=up&time=2026-07-22T12:00:00Z", nil)
+	res := httptest.NewRecorder()
+	mux.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", res.Code, res.Body.String())
+	}
+	settings := chclient.QuerySettingsFromContext(q.lastCtx)
+	if settings[chclient.SettingExperimentalTimeSeriesTable] != 1 {
+		t.Fatalf("settings = %v", settings)
+	}
+}
+
+func TestTimeSeriesMetadataUsesNativeTarget(t *testing.T) {
+	q := &stubQuerier{metaRows: []chclient.MetricMetaRow{{
+		Name: "http_requests_total", Type: "counter", Description: "requests", Unit: "requests",
+	}}}
+	h := prom.New(q, schema.DefaultTimeSeriesMetrics("prometheus"), nil)
+	mux := http.NewServeMux()
+	h.Mount(mux)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/metadata?metric=http_requests_total", nil)
+	res := httptest.NewRecorder()
+	mux.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", res.Code, res.Body.String())
+	}
+	if len(q.metaCalls) != 1 || q.metaCalls[0].kind != "" || !strings.Contains(q.metaCalls[0].sql, "timeSeriesMetrics(`prometheus`)") {
+		t.Fatalf("metadata calls = %#v", q.metaCalls)
+	}
+	if len(q.metaCalls[0].args) != 1 || q.metaCalls[0].args[0] != "http_requests_total" {
+		t.Fatalf("metadata args = %#v", q.metaCalls[0].args)
+	}
+}
+
+// timeSeriesSelectorBounds extracts the [start, end] the emitted native scan
+// passes to timeSeriesSelector, so window assertions stay time-independent.
+var timeSeriesSelectorBounds = regexp.MustCompile(
+	"timeSeriesSelector\\(`[^`]+`, \\?, toDateTime64\\('([^']+)', 9\\), toDateTime64\\('([^']+)', 9\\)\\)")
+
+func nativeDiscoveryWindow(t *testing.T, sql string) time.Duration {
+	t.Helper()
+	m := timeSeriesSelectorBounds.FindStringSubmatch(sql)
+	if m == nil {
+		t.Fatalf("SQL has no timeSeriesSelector bounds:\n%s", sql)
+	}
+	const layout = "2006-01-02 15:04:05.000000000"
+	start, err := time.Parse(layout, m[1])
+	if err != nil {
+		t.Fatalf("parse start %q: %v", m[1], err)
+	}
+	end, err := time.Parse(layout, m[2])
+	if err != nil {
+		t.Fatalf("parse end %q: %v", m[2], err)
+	}
+	return end.Sub(start)
+}
+
+func TestTimeSeriesMetadataWithoutWindowUsesDiscoveryLookback(t *testing.T) {
+	q := &stubQuerier{}
+	h := prom.New(q, schema.DefaultTimeSeriesMetrics("prometheus"), nil)
+	mux := http.NewServeMux()
+	h.Mount(mux)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/series?match%5B%5D=up", nil)
+	res := httptest.NewRecorder()
+	mux.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", res.Code, res.Body.String())
+	}
+	// A windowless probe scans [now-lookback, now], not full history.
+	if strings.Contains(q.lastSQL, "1970-01-01") {
+		t.Fatalf("native discovery still scans from epoch:\n%s", q.lastSQL)
+	}
+	if got := nativeDiscoveryWindow(t, q.lastSQL); got != schema.DefaultTimeSeriesDiscoveryLookback {
+		t.Fatalf("discovery window = %s, want %s", got, schema.DefaultTimeSeriesDiscoveryLookback)
+	}
+}
+
+func TestTimeSeriesMetadataWindowHonorsConfiguredLookback(t *testing.T) {
+	const lookback = 3 * time.Hour
+	m := schema.DefaultTimeSeriesMetrics("prometheus")
+	m.TimeSeriesDiscoveryLookback = lookback
+	q := &stubQuerier{}
+	h := prom.New(q, m, nil)
+	mux := http.NewServeMux()
+	h.Mount(mux)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/series?match%5B%5D=up", nil)
+	res := httptest.NewRecorder()
+	mux.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", res.Code, res.Body.String())
+	}
+	if got := nativeDiscoveryWindow(t, q.lastSQL); got != lookback {
+		t.Fatalf("discovery window = %s, want %s", got, lookback)
 	}
 }
 

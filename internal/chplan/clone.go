@@ -32,6 +32,9 @@ func CloneNode(n Node) Node {
 		c.UnionTables = cloneStrings(v.UnionTables)
 		c.Columns = cloneStrings(v.Columns)
 		return &c
+	case *TimeSeriesScan:
+		c := *v
+		return &c
 	case *Filter:
 		return &Filter{Input: CloneNode(v.Input), Predicate: cloneExpr(v.Predicate)}
 	case *SearchTraceLimit:

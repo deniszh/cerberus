@@ -93,6 +93,10 @@ var minCHBase = chopt.Version{Major: 24, Minor: 8}
 // above the base raises the requirement, and the base wins otherwise.
 var minCHNativeRate = chopt.Version{Major: 25, Minor: 9}
 
+// minCHTimeSeries is the first release with the native TimeSeries source and
+// quantilePrometheusHistogram aggregate used by the adapter.
+var minCHTimeSeries = chopt.Version{Major: 25, Minor: 10}
+
 // attrMapType is the ClickHouse type the OTel-CH attribute-map columns
 // (Attributes / ResourceAttributes / ScopeAttributes) must carry. Stored
 // canonical (no spaces); the deployed type read from system.columns is
@@ -129,6 +133,9 @@ func (r Requirements) minVersion() chopt.Version {
 		if minCHNativeRate.AtLeast(min) {
 			min = minCHNativeRate
 		}
+	}
+	if r.Metrics.IsTimeSeries() && minCHTimeSeries.AtLeast(min) {
+		min = minCHTimeSeries
 	}
 	return min
 }
@@ -396,7 +403,9 @@ func matchesTransportPhrase(err error) bool {
 func checkVersion(ctx context.Context, q Querier, req Requirements) (problems []string, unreachable, dbAbsent error) {
 	min := req.minVersion()
 	rateNote := "native rate disabled"
-	if req.NativeRateEnabled {
+	if req.Metrics.IsTimeSeries() {
+		rateNote = "native TimeSeries metrics source enabled"
+	} else if req.NativeRateEnabled {
 		rateNote = "native rate enabled"
 	}
 
@@ -443,31 +452,33 @@ func requiredTables(req Requirements) []tableReq {
 	m := req.Metrics
 	var tables []tableReq
 
-	// Gauge + Sum share the plain-sample shape: name, timestamp, value,
-	// service, and the two attribute maps. These are the columns the
-	// PromQL emitter projects for a Sample.
-	for _, t := range []string{m.GaugeTable, m.SumTable} {
-		tables = append(tables, tableReq{
-			name: t,
-			columns: nonEmpty(
-				m.MetricNameColumn, m.TimestampColumn, m.ValueColumn,
-				m.ServiceNameColumn, m.AttributesColumn, m.ResourceAttributesColumn,
-			),
-			attrMap: nonEmpty(m.AttributesColumn, m.ResourceAttributesColumn, m.ScopeAttributesColumn),
-		})
-	}
-	// Histogram + exp-histogram carry the decomposed observation columns
-	// instead of a Value: Count / Sum live on the row keyed by the bare
-	// metric name. The attribute maps still apply.
-	for _, t := range []string{m.HistogramTable, m.ExpHistogramTable} {
-		tables = append(tables, tableReq{
-			name: t,
-			columns: nonEmpty(
-				m.MetricNameColumn, m.TimestampColumn, m.CountColumn, m.SumColumn,
-				m.AttributesColumn, m.ResourceAttributesColumn,
-			),
-			attrMap: nonEmpty(m.AttributesColumn, m.ResourceAttributesColumn, m.ScopeAttributesColumn),
-		})
+	if !m.IsTimeSeries() {
+		// Gauge + Sum share the plain-sample shape: name, timestamp, value,
+		// service, and the two attribute maps. These are the columns the
+		// PromQL emitter projects for a Sample.
+		for _, t := range []string{m.GaugeTable, m.SumTable} {
+			tables = append(tables, tableReq{
+				name: t,
+				columns: nonEmpty(
+					m.MetricNameColumn, m.TimestampColumn, m.ValueColumn,
+					m.ServiceNameColumn, m.AttributesColumn, m.ResourceAttributesColumn,
+				),
+				attrMap: nonEmpty(m.AttributesColumn, m.ResourceAttributesColumn, m.ScopeAttributesColumn),
+			})
+		}
+		// Histogram + exp-histogram carry the decomposed observation columns
+		// instead of a Value: Count / Sum live on the row keyed by the bare
+		// metric name. The attribute maps still apply.
+		for _, t := range []string{m.HistogramTable, m.ExpHistogramTable} {
+			tables = append(tables, tableReq{
+				name: t,
+				columns: nonEmpty(
+					m.MetricNameColumn, m.TimestampColumn, m.CountColumn, m.SumColumn,
+					m.AttributesColumn, m.ResourceAttributesColumn,
+				),
+				attrMap: nonEmpty(m.AttributesColumn, m.ResourceAttributesColumn, m.ScopeAttributesColumn),
+			})
+		}
 	}
 
 	l := req.Logs
@@ -521,6 +532,16 @@ func nonEmpty(vals ...string) []string {
 // transient (the schema race), so it lands in the second slice and is NOT
 // a wrong-shape problem; a table that exists but has the wrong columns is.
 func checkSchema(ctx context.Context, q Querier, req Requirements) (problems, absent []string, unreachable error) {
+	if req.Metrics.IsTimeSeries() {
+		nativeProblems, nativeAbsent, unreach := checkTimeSeries(ctx, q, req.Database, req.Metrics.TimeSeriesTable)
+		if unreach != nil {
+			return nil, nil, unreach
+		}
+		problems = append(problems, nativeProblems...)
+		if nativeAbsent {
+			absent = append(absent, req.Metrics.TimeSeriesTable)
+		}
+	}
 	seen := map[string]bool{}
 	for _, t := range requiredTables(req) {
 		if t.name == "" || seen[t.name] {
@@ -541,6 +562,127 @@ func checkSchema(ctx context.Context, q Querier, req Requirements) (problems, ab
 		}
 	}
 	return problems, absent, nil
+}
+
+const timeSeriesEngine = "TimeSeries"
+
+func checkTimeSeries(ctx context.Context, q Querier, database, table string) (problems []string, absent bool, unreachable error) {
+	if table == "" {
+		return []string{"native TimeSeries metrics table is empty"}, false, nil
+	}
+	sql, args := chsql.NewQuery().
+		Select(chsql.As(chsql.Col("engine"), "name"), chsql.As(chsql.Col("create_table_query"), "type")).
+		From(chsql.Qual("system", "tables")).
+		Where(
+			chsql.Eq(chsql.Col("database"), chsql.Lit(database)),
+			chsql.Eq(chsql.Col("name"), chsql.Lit(table)),
+		).
+		Build()
+	rows, err := q.QueryNameTypePairs(ctx, sql, args...)
+	if err != nil {
+		if isUnreachable(err) {
+			return nil, false, err
+		}
+		return []string{fmt.Sprintf("could not introspect TimeSeries table %s: %v", table, err)}, false, nil
+	}
+	if len(rows) == 0 {
+		return nil, true, nil
+	}
+	if rows[0].Name != timeSeriesEngine {
+		problems = append(problems, fmt.Sprintf("table %s: expected engine %s, found %s", table, timeSeriesEngine, rows[0].Name))
+		return problems, false, nil
+	}
+
+	ctx = chclient.WithTimeSeriesTableSetting(ctx)
+	targets := []struct {
+		name    string
+		columns []timeSeriesColumnReq
+		allowed map[string]bool
+	}{
+		{
+			name: "timeSeriesSamples",
+			columns: []timeSeriesColumnReq{
+				{name: "id", valid: validTimeSeriesID},
+				{name: "timestamp", valid: func(typ string) bool { return strings.HasPrefix(normalizeType(typ), "DateTime64(") }},
+				{name: "value", valid: func(typ string) bool { return typ == "Float32" || typ == "Float64" }},
+			},
+		},
+		{
+			name: "timeSeriesTags",
+			columns: []timeSeriesColumnReq{
+				{name: "id", valid: validTimeSeriesID},
+				{name: "metric_name", valid: func(typ string) bool { return normalizeType(typ) == "String" }},
+				{name: "tags", valid: func(typ string) bool { return normalizeType(typ) == attrMapType }},
+			},
+			allowed: map[string]bool{"id": true, "metric_name": true, "tags": true, "min_time": true, "max_time": true, "all_tags": true},
+		},
+		{
+			name: "timeSeriesMetrics",
+			columns: []timeSeriesColumnReq{
+				{name: "metric_family_name", valid: func(typ string) bool { return normalizeType(typ) == "String" }},
+				{name: "type", valid: func(typ string) bool { return normalizeType(typ) == "String" }},
+				{name: "unit", valid: func(typ string) bool { return normalizeType(typ) == "String" }},
+				{name: "help", valid: func(typ string) bool { return normalizeType(typ) == "String" }},
+			},
+		},
+	}
+	for _, target := range targets {
+		targetProblems, unreach := checkTimeSeriesTarget(ctx, q, table, target.name, target.columns, target.allowed)
+		if unreach != nil {
+			return nil, false, unreach
+		}
+		problems = append(problems, targetProblems...)
+	}
+	return problems, false, nil
+}
+
+type timeSeriesColumnReq struct {
+	name  string
+	valid func(string) bool
+}
+
+func checkTimeSeriesTarget(
+	ctx context.Context,
+	q Querier,
+	table, function string,
+	required []timeSeriesColumnReq,
+	allowed map[string]bool,
+) (problems []string, unreachable error) {
+	sql, args := chsql.DescribeTable(chsql.Call(function, chsql.Col(table)))
+	rows, err := q.QueryNameTypePairs(ctx, sql, args...)
+	if err != nil {
+		if isUnreachable(err) {
+			return nil, err
+		}
+		return []string{fmt.Sprintf("could not inspect %s(%s): %v", function, table, err)}, nil
+	}
+	types := make(map[string]string, len(rows))
+	for _, row := range rows {
+		types[row.Name] = row.Type
+		if allowed != nil && !allowed[row.Name] {
+			problems = append(problems, fmt.Sprintf("%s(%s): mapped tag column %s is not supported", function, table, row.Name))
+		}
+	}
+	for _, column := range required {
+		typ, ok := types[column.name]
+		if !ok {
+			problems = append(problems, fmt.Sprintf("%s(%s): missing required column %s", function, table, column.name))
+			continue
+		}
+		if !column.valid(typ) {
+			problems = append(problems, fmt.Sprintf("%s(%s) column %s: unsupported type %s", function, table, column.name, typ))
+		}
+	}
+	return problems, nil
+}
+
+func validTimeSeriesID(typ string) bool {
+	switch normalizeType(typ) {
+	case "UUID", "UInt64", "UInt128", "FixedString(16)":
+		return true
+	default:
+		return false
+	}
 }
 
 // checkTable introspects one table via system.columns and validates its

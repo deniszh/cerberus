@@ -1,6 +1,9 @@
 package schema
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // TestDefaultOTelMetricsFromEnv_Unset confirms that with no env vars
 // set, the env-aware factory returns the exact same value as the
@@ -122,6 +125,64 @@ func TestDefaultOTelMetricsFromEnv_PromResourceLabels(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDefaultMetricsFromEnv_TimeSeries(t *testing.T) {
+	t.Setenv(EnvMetricsSource, "timeseries")
+	t.Setenv(EnvMetricsTimeSeriesTable, "prometheus")
+	t.Setenv(EnvMetricsTimeSeriesDiscoveryLookback, "")
+	got, err := DefaultMetricsFromEnv()
+	if err != nil {
+		t.Fatalf("DefaultMetricsFromEnv: %v", err)
+	}
+	if !got.IsTimeSeries() || got.TimeSeriesTable != "prometheus" {
+		t.Fatalf("got %+v", got)
+	}
+	if got.MetricNameColumn != "MetricName" || got.AttributesColumn != "Attributes" || got.TimestampColumn != "TimeUnix" || got.ValueColumn != "Value" {
+		t.Fatalf("canonical aliases not populated: %+v", got)
+	}
+	if got.TimeSeriesDiscoveryLookback != DefaultTimeSeriesDiscoveryLookback {
+		t.Fatalf("discovery lookback = %s, want default %s", got.TimeSeriesDiscoveryLookback, DefaultTimeSeriesDiscoveryLookback)
+	}
+}
+
+func TestDefaultMetricsFromEnv_TimeSeriesLookbackOverride(t *testing.T) {
+	t.Setenv(EnvMetricsSource, "timeseries")
+	t.Setenv(EnvMetricsTimeSeriesTable, "prometheus")
+	t.Setenv(EnvMetricsTimeSeriesDiscoveryLookback, "6h")
+	got, err := DefaultMetricsFromEnv()
+	if err != nil {
+		t.Fatalf("DefaultMetricsFromEnv: %v", err)
+	}
+	if want := 6 * time.Hour; got.TimeSeriesDiscoveryLookback != want {
+		t.Fatalf("discovery lookback = %s, want %s", got.TimeSeriesDiscoveryLookback, want)
+	}
+}
+
+func TestDefaultMetricsFromEnv_TimeSeriesRejectsInvalidLookback(t *testing.T) {
+	t.Setenv(EnvMetricsSource, "timeseries")
+	t.Setenv(EnvMetricsTimeSeriesTable, "prometheus")
+	for _, bad := range []string{"nope", "0", "-1h"} {
+		t.Setenv(EnvMetricsTimeSeriesDiscoveryLookback, bad)
+		if _, err := DefaultMetricsFromEnv(); err == nil {
+			t.Fatalf("expected error for lookback %q", bad)
+		}
+	}
+}
+
+func TestDefaultMetricsFromEnv_TimeSeriesRequiresTable(t *testing.T) {
+	t.Setenv(EnvMetricsSource, "timeseries")
+	t.Setenv(EnvMetricsTimeSeriesTable, "")
+	if _, err := DefaultMetricsFromEnv(); err == nil {
+		t.Fatal("expected missing TimeSeries table error")
+	}
+}
+
+func TestDefaultMetricsFromEnv_RejectsUnknownSource(t *testing.T) {
+	t.Setenv(EnvMetricsSource, "other")
+	if _, err := DefaultMetricsFromEnv(); err == nil {
+		t.Fatal("expected unknown metrics source error")
 	}
 }
 

@@ -1427,10 +1427,9 @@ type MetricMetaRow struct {
 	Type        string
 }
 
-// QueryMetricMeta runs sql and decodes each row as a (name, description,
-// unit) triple. The caller supplies the `metricType` (gauge / counter /
-// histogram) since the table the row came from determines that — the SQL
-// itself only returns the OTel columns.
+// QueryMetricMeta runs sql and decodes metadata rows. OTel callers supply a
+// non-empty metricType and return (name, description, unit); native
+// TimeSeries callers pass an empty metricType and return type as column four.
 //
 // Guarded by the circuit breaker (see [Client] doc).
 func (c *Client) QueryMetricMeta(ctx context.Context, sql, metricType string, args ...any) ([]MetricMetaRow, error) {
@@ -1455,7 +1454,13 @@ func (c *Client) QueryMetricMeta(ctx context.Context, sql, metricType string, ar
 	for rows.Next() {
 		var r MetricMetaRow
 		r.Type = metricType
-		if err := rows.Scan(&r.Name, &r.Description, &r.Unit); err != nil {
+		var err error
+		if metricType == "" {
+			err = rows.Scan(&r.Name, &r.Description, &r.Unit, &r.Type)
+		} else {
+			err = rows.Scan(&r.Name, &r.Description, &r.Unit)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("chclient: scan: %w", err)
 		}
 		out = append(out, r)
@@ -1689,10 +1694,9 @@ type NameTypePair struct {
 	Type string
 }
 
-// QueryNameTypePairs runs sql and decodes a two-string-column result
-// (name, type) into a flat slice. Used by the startup preflight to read
-// `system.columns` for the configured tables — the projection is
-// (name, type) and Scan binds positionally.
+// QueryNameTypePairs decodes the first two string columns as (name, type).
+// Additional string columns are discarded so the same helper can consume
+// both the two-column system-table projections and DESCRIBE TABLE output.
 //
 // Guarded by the circuit breaker: returns ErrCircuitOpen instantly when
 // the breaker is OPEN, no execute span opened.
@@ -1713,11 +1717,21 @@ func (c *Client) QueryNameTypePairs(ctx context.Context, sql string, args ...any
 	defer func() {
 		_ = rows.Close()
 	}()
+	columns := rows.Columns()
+	if len(columns) < 2 {
+		return nil, fmt.Errorf("chclient: query returned %d columns; expected at least name and type", len(columns))
+	}
 
 	var out []NameTypePair
 	for rows.Next() {
 		var p NameTypePair
-		if err := rows.Scan(&p.Name, &p.Type); err != nil {
+		extra := make([]string, len(columns)-2)
+		dest := make([]any, 0, len(columns))
+		dest = append(dest, &p.Name, &p.Type)
+		for i := range extra {
+			dest = append(dest, &extra[i])
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return nil, fmt.Errorf("chclient: scan: %w", err)
 		}
 		out = append(out, p)

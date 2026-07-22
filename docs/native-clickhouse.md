@@ -1,23 +1,25 @@
 # Native ClickHouse: what cerberus uses, and upstream positioning
 
-This note records two things and nothing more: the native ClickHouse
-capability cerberus exploits **today**, and where cerberus sits relative
-to ClickHouse's own observability tracks (the upstream positioning).
+This note records the native ClickHouse capabilities cerberus exploits and
+where cerberus sits relative to ClickHouse's observability tracks.
 
 The `timeSeries*ToGrid` aggregates cerberus's heavy lowerings would push
-upstream are largely already shipped or in-flight by ClickHouse staff; the
-one cerberus-adjacent gap lives in an engine cerberus does not use. cerberus's
-actual job sits in the gap both of ClickHouse's observability tracks leave. See
-**Upstream positioning** below.
+upstream are largely already shipped or in-flight by ClickHouse staff.
 
 ## A. What cerberus uses today
 
-Cerberus opportunistically lowers PromQL/LogQL/TraceQL to ClickHouse's
-*shipped* native aggregates and engine features whenever the connected
-server supports them. Each lowering is version-floored and feature-gated,
-so an older or differently-configured server transparently falls back to
-the portable SQL path. What it currently exploits:
+Cerberus lowers PromQL/LogQL/TraceQL to ClickHouse's *shipped* native
+aggregates and engine features whenever the connected server supports them.
+Optimization lowerings are version-floored and feature-gated, so unsupported
+servers fall back to portable SQL. The TimeSeries source is an explicit,
+preflight-gated configuration choice. What cerberus currently exploits:
 
+- **`TimeSeries` metrics source** (ClickHouse 25.10+) — an alternative to the
+  default OTel exporter tables. Cerberus delegates selector parsing and sample
+  pruning to `timeSeriesSelector`, joins labels from `timeSeriesTags`, and reads
+  API metadata from `timeSeriesMetrics`. Enable it with
+  `CERBERUS_METRICS_SOURCE=timeseries` and
+  `CERBERUS_SCHEMA_METRICS_TIMESERIES_TABLE=<table>`.
 - **`timeSeriesRateToGrid`** (`rate`, ClickHouse 25.6; auto-enabled at 25.9,
   the left-open window fix) — computes a whole PromQL grid in one columnar pass
   per series instead of exploding each sample into per-anchor copies.
@@ -39,8 +41,8 @@ file is the source of truth; this note deliberately does not duplicate it.
 
 ## B. Upstream positioning
 
-ClickHouse pursues observability along two parallel tracks, and cerberus
-is on neither:
+ClickHouse pursues observability along two parallel tracks. Cerberus can read
+the first for metrics and continues to bridge the second:
 
 1. **Core "Prometheus backend"** — the `TimeSeries` table engine, the
    `prometheusQuery` / `prometheusQueryRange` PromQL engine, and the
@@ -50,11 +52,10 @@ is on neither:
 2. **ClickStack / HyperDX** — OpenTelemetry `otel_metrics_*` tables
    queried via SQL or Lucene, with **no** PromQL surface at all.
 
-Cerberus's job is PromQL/LogQL/TraceQL over **arbitrary, pre-existing**
-ClickHouse schemas. That sits in the gap both tracks leave: track 1
-requires you adopt ClickHouse's Prometheus schema, and track 2 offers no
-PromQL. Arbitrary-schema PromQL is cerberus's moat, and it is exactly the
-thing neither upstream track provides.
+The native source is opt-in and operator-provisioned; cerberus does not create
+or migrate `TimeSeries` tables. The default remains the OTel exporter layout,
+which supplies PromQL where ClickStack does not. LogQL and TraceQL continue to
+read OTel tables in either metrics mode.
 
 ### We are not upstreaming aggregates to ClickHouse
 

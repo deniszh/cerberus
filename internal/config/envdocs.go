@@ -151,8 +151,10 @@ var envDocGroups = []envDocGroup{
 	{
 		Name: "Schema provisioning",
 		Intro: "The auto-create hook (off by default) runs the idempotent OTel-CH exporter DDL\n" +
-			"at startup before HTTP serving begins. Every knob below shapes that DDL and is\n" +
-			"a no-op unless `CERBERUS_AUTO_CREATE_SCHEMA=true`. `CERBERUS_REQUIREMENTS_CHECK`\n" +
+			"at startup before HTTP serving begins. In native TimeSeries metrics mode it\n" +
+			"creates only the OTel logs and traces tables; the metrics table remains\n" +
+			"operator-owned. Every knob below shapes that DDL and is a no-op unless\n" +
+			"`CERBERUS_AUTO_CREATE_SCHEMA=true`. `CERBERUS_REQUIREMENTS_CHECK`\n" +
 			"gates the boot-time version + schema-shape preflight that runs after the\n" +
 			"auto-create step. The schema-shape table-name overrides\n" +
 			"(`CERBERUS_SCHEMA_*_TABLE`) and the Prometheus resource-label allowlist\n" +
