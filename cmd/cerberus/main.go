@@ -207,8 +207,13 @@ func enabledHeadNames(cfg config.Config) []string {
 }
 
 func main() {
+	// --version / -v / version is resolved BEFORE cobra is constructed and is the
+	// SOLE authority for a version dump: the distroless container healthcheck
+	// (PR #297) probes the binary this way and depends on the output being the
+	// bare Version string. cobra's built-in .Version mechanism is deliberately
+	// NOT used — it reformats the output and would claim -v for itself.
 	if isVersionFlag(os.Args) {
-		fmt.Fprintln(os.Stdout, Version)
+		printVersion(os.Stdout)
 		return
 	}
 
@@ -218,9 +223,13 @@ func main() {
 	bootstrap := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(bootstrap)
 
-	if err := run(); err != nil {
+	// Bare `cerberus` (no subcommand) starts the server via the root RunE; the
+	// subcommands cover migrate + the doc/analysis generators. main() owns the
+	// slog.Error + os.Exit: cobra runs with SilenceErrors so the error is logged
+	// once here, and the typed migration errors are mapped to their exit codes.
+	if err := newRootCmd(run).Execute(); err != nil {
 		slog.Default().Error("cerberus exited with error", "err", err)
-		os.Exit(1)
+		os.Exit(exitCodeForError(err))
 	}
 }
 
@@ -531,12 +540,15 @@ func newPromHandler(client *chclient.Client, cfg config.Config, optSet chopt.Ena
 //	staleness = enabled ? NativeStalenessLowerer{Fallback: FanoutStalenessLowerer{}} : FanoutStalenessLowerer{}
 //	changes   = enabled ? NativeChangesLowerer{Fallback: FanoutChangesLowerer{}} : FanoutChangesLowerer{}
 //	resets    = enabled ? NativeResetsLowerer{Fallback: FanoutResetsLowerer{}} : FanoutResetsLowerer{}
+//	deriv     = enabled ? NativeDerivLowerer{Fallback: FanoutDerivLowerer{}} : FanoutDerivLowerer{}
+//	predict   = enabled ? NativePredictLinearLowerer{Fallback: FanoutPredictLinearLowerer{}} : FanoutPredictLinearLowerer{}
 //
 // The fan-out impl is the concrete DEFAULT (never nil), and the native impl
 // embeds it as the fallback for shapes it cannot handle. The features are
 // independent, so the table composes per-function — native rate can be on while
-// native staleness / changes / resets are off, and vice versa (changes/resets
-// also carry a higher 25.9 floor than rate/resample's 25.6). The per-query
+// native staleness / changes / resets / deriv / predict_linear are off, and vice
+// versa (changes/resets/deriv/predict_linear also carry a higher 25.9 floor than
+// rate/resample's 25.6). The per-query
 // lowering then
 // dispatches through this table as a plain interface method call: NO
 // feature/version read, NO nil/presence check.
@@ -561,6 +573,16 @@ func nativeRangeLowerers(optSet chopt.EnabledSet) promql.RangeLowerers {
 		l.Resets = promql.NativeResetsLowerer{Fallback: promql.FanoutResetsLowerer{}}
 	} else {
 		l.Resets = promql.FanoutResetsLowerer{}
+	}
+	if optSet.Has(chopt.FeatureTSGridDeriv) {
+		l.Deriv = promql.NativeDerivLowerer{Fallback: promql.FanoutDerivLowerer{}}
+	} else {
+		l.Deriv = promql.FanoutDerivLowerer{}
+	}
+	if optSet.Has(chopt.FeatureTSGridPredictLinear) {
+		l.PredictLinear = promql.NativePredictLinearLowerer{Fallback: promql.FanoutPredictLinearLowerer{}}
+	} else {
+		l.PredictLinear = promql.FanoutPredictLinearLowerer{}
 	}
 	return l
 }

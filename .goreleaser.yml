@@ -23,25 +23,6 @@ builds:
       - amd64
       - arm64
 
-  # migrate — the offline pre-cutover migration preview CLI (./cmd/migrate).
-  # Shipped as its own released binary + tar.gz archive alongside cerberus,
-  # with an identical build profile (static CGO-off, -trimpath, stripped).
-  - id: migrate
-    main: ./cmd/migrate
-    binary: migrate
-    env:
-      - CGO_ENABLED=0
-    flags:
-      - -trimpath
-    ldflags:
-      - -s -w -X main.Version={{.Version}}
-    goos:
-      - linux
-      - darwin
-    goarch:
-      - amd64
-      - arm64
-
 archives:
   - id: cerberus
     ids:
@@ -58,22 +39,31 @@ archives:
       - README.md
       - CHANGELOG.md
 
-  # migrate CLI archive — same tar.gz shape + doc set as the cerberus archive,
-  # scoped to the migrate build so each archive carries exactly one binary.
-  - id: migrate
+# Homebrew formula published to the tsouza/homebrew-tap tap, so operators can
+# `brew install tsouza/tap/cerberus`. skip_upload: auto means prereleases
+# (rc.*) never write a formula — only stable releases publish. The cross-repo
+# push needs a PAT (the default GITHUB_TOKEN cannot push to another repo); it is
+# supplied by the HOMEBREW_TAP_GITHUB_TOKEN secret wired in release.yml.
+#
+# We use `brews:` (a Homebrew FORMULA), not `homebrew_casks:`, on purpose:
+# goreleaser is nudging toward casks, but casks are macOS-only, and cerberus is
+# a Linux-first server binary — a formula installs on both Linuxbrew and macOS.
+brews:
+  - name: cerberus
     ids:
-      - migrate
-    name_template: "migrate_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
-    formats:
-      - tar.gz
-    format_overrides:
-      - goos: windows
-        formats:
-          - zip
-    files:
-      - LICENSE
-      - README.md
-      - CHANGELOG.md
+      - cerberus
+    repository:
+      owner: tsouza
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    homepage: "https://github.com/tsouza/cerberus"
+    description: "Drop-in Prometheus / Loki / Tempo HTTP gateway for ClickHouse"
+    license: "Apache-2.0"
+    skip_upload: auto
+    install: |
+      bin.install "cerberus"
+    test: |
+      system "#{bin}/cerberus", "--version"
 
 checksum:
   name_template: "checksums.txt"

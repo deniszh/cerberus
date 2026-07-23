@@ -983,11 +983,12 @@ data already persisted.
   container images) from a Git tag. Source code is compiled, the binary
   is statically linked (`CGO_ENABLED=0` in release builds), and the
   version string is injected via `-ldflags` so `Version` in
-  `cmd/cerberus/main.go` reflects the tag. Two binaries ship per release:
-  the `cerberus` gateway and the `migrate` offline migration-preview CLI
-  (`./cmd/migrate`), each as its own `tar.gz` archive
-  (`cerberus_<ver>_<os>_<arch>.tar.gz` / `migrate_<ver>_<os>_<arch>.tar.gz`)
-  and both baked into the container image under `/usr/local/bin/`.
+  `cmd/cerberus/main.go` reflects the tag. A single `cerberus` binary
+  (`./cmd/cerberus`) ships per release as a `tar.gz` archive
+  (`cerberus_<ver>_<os>_<arch>.tar.gz`) and is baked into the container
+  image under `/usr/local/bin/`. Every CLI — the server plus the offline
+  migration preview (`cerberus migrate …`) and the doc/analysis generators
+  — is a subcommand of that one cobra-based binary.
 - **Release** — the build output is combined with the deployment
   configuration. In Kubernetes that means a specific image tag/SHA in the
   Helm values (`test/e2e/k3s/cerberus-values.yaml` for the e2e stack) plus
@@ -1040,16 +1041,28 @@ publish gates handle either or both. The `:latest` image tag advances only for
 the highest stable `v*` release (a prerelease or a stable backport never drags
 it backwards) — `RELEASE_IS_LATEST` is computed in `release.yml`.
 
-#### Homebrew tap (future)
+#### Homebrew tap
 
-The release currently ships raw `tar.gz` archives + container images. A Homebrew
-formula can be added later by giving goreleaser a `brews:` block that points at a
-`tsouza/homebrew-tap` repo (the tap must exist first, and the release token must
-be able to push to it). It was deliberately left out of the initial `migrate` +
-`cerberus` binary release: a `brews:` block whose tap repo does not yet exist
-fails the goreleaser release step, so wiring it up is gated on creating that
-repo. Add the block — one entry per binary that should be `brew install`-able —
-in a follow-up once `tsouza/homebrew-tap` exists.
+Stable releases publish a Homebrew formula to the
+[`tsouza/homebrew-tap`](https://github.com/tsouza/homebrew-tap) tap, so operators
+can install the single `cerberus` binary with:
+
+```sh
+brew install tsouza/tap/cerberus
+```
+
+This is wired via the goreleaser `brews:` block (a Homebrew *formula*, not a
+cask, so it installs on Linuxbrew as well as macOS). `skip_upload: auto` means
+`rc.*` prereleases never write a formula — only stable releases publish.
+
+Two prerequisites make the push work, and both are one-time:
+
+1. The tap repo `tsouza/homebrew-tap` exists (public).
+2. A PAT with push (`contents: write`) access to that tap is stored as the
+   `HOMEBREW_TAP_GITHUB_TOKEN` repository secret on `tsouza/cerberus`. The
+   default workflow `GITHUB_TOKEN` **cannot** push to another repo, so this
+   secret is mandatory — without it the brew push on the next stable release
+   fails.
 
 #### Maintenance lines (hotfix backports)
 

@@ -5,7 +5,7 @@
 // UNSUPPORTED when the engine cannot emit it.
 //
 // The whole flow is read-only and offline. Corpus harvesting reads rule files;
-// explanation is delegated to an Explainer (wired in cmd/migrate over
+// explanation is delegated to an Explainer (wired in cmd/cerberus over
 // engine.DryRunSQL, which never touches a ClickHouse connection). Nothing here
 // estimates cardinality — row counts are data-dependent and cannot be known
 // without a database, so the report says so explicitly rather than guessing.
@@ -32,17 +32,24 @@ const (
 	KindPanel  = "panel"
 )
 
-// LangPromQL tags every harvested query's source language. The corpus is
-// PromQL-only today; the field is carried explicitly so a future LogQL/TraceQL
-// corpus can share the same schema without a version bump breaking readers.
-const LangPromQL = "promql"
+// Lang tags every harvested query's source query language. The corpus is
+// three-headed: a query resolves to PromQL, LogQL, or TraceQL from the
+// datasource / rule-file it was harvested from, and the tag rides through the
+// corpus so downstream readers route each query to the right engine.
+const (
+	LangPromQL  = "promql"
+	LangLogQL   = "logql"
+	LangTraceQL = "traceql"
+)
 
-// HarvestedQuery is one PromQL expression pulled from a corpus source, tagged
-// with where it came from and whether it backs a recording or alerting rule.
+// HarvestedQuery is one query expression pulled from a corpus source, tagged
+// with where it came from, whether it backs a recording/alerting rule or a
+// dashboard panel, and its source query language.
 type HarvestedQuery struct {
 	Expr   string
 	Source string // e.g. "rule:<file>/<group>/<name>"
-	Kind   string // KindRecord | KindAlert
+	Kind   string // KindRecord | KindAlert | KindPanel
+	Lang   string // LangPromQL | LangLogQL | LangTraceQL
 }
 
 // SkippedEntry records a corpus entry the harvester could not turn into a query —
@@ -59,11 +66,24 @@ type CorpusSource interface {
 	Harvest(ctx context.Context) ([]HarvestedQuery, []SkippedEntry, error)
 }
 
-// FileSource harvests queries from Prometheus rule files. RulePaths holds file
-// paths or globs; each match is read and parsed as a rule file, and one
-// HarvestedQuery is emitted per recording/alerting rule.
+// FileSource harvests queries from Prometheus-shaped rule files. RulePaths holds
+// file paths or globs; each match is read and parsed as a rule file, and one
+// HarvestedQuery is emitted per recording/alerting rule. Loki recording/alerting
+// rule files use the identical YAML shape, so the same parser harvests them —
+// Lang selects the tag every emitted query carries (PromQL for Prometheus rules,
+// LogQL for Loki rules). An empty Lang defaults to PromQL.
 type FileSource struct {
 	RulePaths []string
+	Lang      string
+}
+
+// lang returns the source's query-language tag, defaulting an unset Lang to
+// PromQL so the zero-value FileSource keeps harvesting Prometheus rules.
+func (s FileSource) lang() string {
+	if s.Lang == "" {
+		return LangPromQL
+	}
+	return s.Lang
 }
 
 // Harvest expands every RulePaths entry, reads and parses each matched rule
@@ -96,7 +116,7 @@ func (s FileSource) Harvest(_ context.Context) ([]HarvestedQuery, []SkippedEntry
 				skipped = append(skipped, SkippedEntry{Source: file, Reason: err.Error()})
 				continue
 			}
-			q, sk := harvestFile(file, rg)
+			q, sk := harvestFile(file, rg, s.lang())
 			queries = append(queries, q...)
 			skipped = append(skipped, sk...)
 		}
@@ -105,9 +125,9 @@ func (s FileSource) Harvest(_ context.Context) ([]HarvestedQuery, []SkippedEntry
 }
 
 // harvestFile flattens one parsed rule file's groups into HarvestedQuery /
-// SkippedEntry entries. A rule with no name or no expression is skipped (counted),
-// never emitted as an empty query.
-func harvestFile(file string, rg promrules.RuleGroups) ([]HarvestedQuery, []SkippedEntry) {
+// SkippedEntry entries, tagging each emitted query with lang. A rule with no name
+// or no expression is skipped (counted), never emitted as an empty query.
+func harvestFile(file string, rg promrules.RuleGroups, lang string) ([]HarvestedQuery, []SkippedEntry) {
 	var (
 		queries []HarvestedQuery
 		skipped []SkippedEntry
@@ -127,7 +147,7 @@ func harvestFile(file string, rg promrules.RuleGroups) ([]HarvestedQuery, []Skip
 				skipped = append(skipped, SkippedEntry{Source: source, Reason: "rule has an empty expr"})
 				continue
 			}
-			queries = append(queries, HarvestedQuery{Expr: r.Expr, Source: source, Kind: kind})
+			queries = append(queries, HarvestedQuery{Expr: r.Expr, Source: source, Kind: kind, Lang: lang})
 		}
 	}
 	return queries, skipped
@@ -143,11 +163,15 @@ type Explanation struct {
 	Err  error
 }
 
-// Explainer turns a PromQL query into an Explanation, offline. The cmd/migrate
-// adapter implements it over engine.DryRunSQL so the SQL is byte-identical to
-// what the server would send to ClickHouse.
+// Explainer turns one harvested query into an Explanation, offline. It receives
+// the whole HarvestedQuery (not just the expr) so it can model the query's
+// evaluation MODE: a rule (record/alert) evaluates instantly, while a dashboard
+// panel runs as a query_range — previewing a panel as an instant query would
+// emit SQL the server never runs. The cmd/cerberus adapter implements it over
+// engine.DryRunSQL so the SQL is byte-identical to what the server would send to
+// ClickHouse.
 type Explainer interface {
-	Explain(ctx context.Context, query string) Explanation
+	Explain(ctx context.Context, q HarvestedQuery) Explanation
 }
 
 // Tables walks plan and returns the physical ClickHouse tables it scans —
@@ -188,8 +212,16 @@ func qualify(db, table string) string {
 // Lint returns conservative, offline risk flags read straight off the IR. It
 // deliberately does NOT estimate cardinality — row counts depend on data the
 // preview cannot see. It flags only structural fan-out that is a fact of the
-// plan shape: a PromQL subquery RangeWindow evaluates its inner expression at
-// many anchors per series, a work multiplier worth surfacing before cutover.
+// plan shape, the same across all three heads:
+//
+//   - a PromQL subquery RangeWindow evaluates its inner expression at many
+//     anchors per series, a work multiplier worth surfacing before cutover;
+//   - a TraceQL structural join (`>>` / `<<` / `>` / `<` / `~`) runs a
+//     per-trace parent/child/descendant closure over the matched span set —
+//     the recursive-CTE fan-out that dominates a structure-tab query's cost.
+//
+// Neither is a cardinality estimate: both are multipliers the plan shape makes
+// certain regardless of the data.
 func Lint(plan chplan.Node) []string {
 	seen := map[string]struct{}{}
 	var risks []string
@@ -201,15 +233,16 @@ func Lint(plan chplan.Node) []string {
 		risks = append(risks, msg)
 	}
 	chplan.Walk(plan, func(n chplan.Node) bool {
-		rw, ok := n.(*chplan.RangeWindow)
-		if !ok {
-			return true
-		}
-		if rw.OuterRange > 0 && rw.Step > 0 {
-			// anchors = OuterRange/Step + 1 (end-inclusive grid). This is a
-			// structural fan-out factor from the plan, not a data estimate.
-			anchors := int64(rw.OuterRange/rw.Step) + 1
-			add(fmt.Sprintf("subquery fan-out: inner expression evaluated at %d anchors per series", anchors))
+		switch v := n.(type) {
+		case *chplan.RangeWindow:
+			if v.OuterRange > 0 && v.Step > 0 {
+				// anchors = OuterRange/Step + 1 (end-inclusive grid). This is a
+				// structural fan-out factor from the plan, not a data estimate.
+				anchors := int64(v.OuterRange/v.Step) + 1
+				add(fmt.Sprintf("subquery fan-out: inner expression evaluated at %d anchors per series", anchors))
+			}
+		case *chplan.StructuralJoin:
+			add(fmt.Sprintf("structural-join fan-out: %s closure evaluated per matched trace", v.Op))
 		}
 		return true
 	})
@@ -244,7 +277,7 @@ func BuildReport(ctx context.Context, src CorpusSource, ex Explainer) (Report, e
 	rep := Report{Skipped: skipped}
 	for _, q := range queries {
 		qr := QueryReport{Query: q}
-		ex := ex.Explain(ctx, q.Expr)
+		ex := ex.Explain(ctx, q)
 		if ex.Err != nil {
 			qr.Unsupported = ex.Err.Error()
 		} else {

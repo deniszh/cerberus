@@ -17,7 +17,7 @@ import (
 // an error (and prints usage) rather than silently succeeding.
 func TestRun_NoFlagsIsError(t *testing.T) {
 	var out, errOut bytes.Buffer
-	if err := run(nil, &out, &errOut); err == nil {
+	if err := runMigrate(nil, &out, &errOut); err == nil {
 		t.Fatal("run with no flags should error")
 	}
 	if out.Len() != 0 {
@@ -29,24 +29,104 @@ func TestRun_NoFlagsIsError(t *testing.T) {
 // package's parse error instead of proceeding.
 func TestRun_UnknownFlagIsError(t *testing.T) {
 	var out, errOut bytes.Buffer
-	if err := run([]string{"--nope"}, &out, &errOut); err == nil {
+	if err := runMigrate([]string{"--nope"}, &out, &errOut); err == nil {
 		t.Fatal("run with an unknown flag should error")
 	}
 }
 
-// TestStringListFlag pins that --rules accumulates both repeated flags and
-// comma-separated values, trimming blanks.
-func TestStringListFlag(t *testing.T) {
-	var l stringList
-	if err := l.Set("a.yml, b.yml"); err != nil {
-		t.Fatal(err)
+// TestRunHelpExitsCleanToStdout pins that -h/--help prints usage to stdout and
+// returns no error (exit 0), with no spurious "flag: help requested" error line
+// on stderr.
+func TestRunHelpExitsCleanToStdout(t *testing.T) {
+	for _, flagArg := range []string{"-h", "--help"} {
+		var out, errOut bytes.Buffer
+		if err := runMigrate([]string{flagArg}, &out, &errOut); err != nil {
+			t.Fatalf("run %s should exit cleanly, got error: %v", flagArg, err)
+		}
+		if out.Len() == 0 {
+			t.Errorf("run %s should print usage to stdout", flagArg)
+		}
+		if errOut.Len() != 0 {
+			t.Errorf("run %s should write nothing to stderr, got: %q", flagArg, errOut.String())
+		}
 	}
-	if err := l.Set(" c.yml "); err != nil {
-		t.Fatal(err)
+}
+
+// TestSubcommandHelpExitsClean pins that every subcommand's -h likewise exits 0
+// with usage on stdout and nothing on stderr — the fix applies to every flagset.
+func TestSubcommandHelpExitsClean(t *testing.T) {
+	for _, sc := range []string{"harvest", "explain", "classify", "rulegraph", "verify", "inventory", "gate"} {
+		var out, errOut bytes.Buffer
+		if err := runMigrate([]string{sc, "-h"}, &out, &errOut); err != nil {
+			t.Errorf("run %s -h should exit cleanly, got: %v", sc, err)
+		}
+		if out.Len() == 0 {
+			t.Errorf("run %s -h should print usage to stdout", sc)
+		}
+		if errOut.Len() != 0 {
+			t.Errorf("run %s -h should write nothing to stderr, got: %q", sc, errOut.String())
+		}
 	}
-	got := strings.Join([]string(l), "|")
+}
+
+// TestRunUnknownSubcommand pins that a mistyped subcommand is a clear error (not a
+// silent fall-through to the root flags that prints "nothing to do").
+func TestRunUnknownSubcommand(t *testing.T) {
+	var out, errOut bytes.Buffer
+	err := runMigrate([]string{"verifyy"}, &out, &errOut)
+	if err == nil {
+		t.Fatal("an unknown subcommand should error")
+	}
+	if !strings.Contains(err.Error(), "unknown command") || !strings.Contains(err.Error(), "verifyy") {
+		t.Errorf("error should name the unknown subcommand, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "nothing to do") {
+		t.Errorf("unknown subcommand must not fall through to the root 'nothing to do', got: %v", err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("unknown subcommand should write nothing to stdout, got: %q", out.String())
+	}
+}
+
+// TestRootUsageListsSubcommands pins that the root usage names every subcommand so
+// an operator can discover them.
+func TestRootUsageListsSubcommands(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if err := runMigrate([]string{"-h"}, &out, &errOut); err != nil {
+		t.Fatalf("run -h: %v", err)
+	}
+	usage := out.String()
+	for _, name := range []string{"schema", "harvest", "explain", "classify", "rulegraph", "verify", "inventory", "gate"} {
+		if !strings.Contains(usage, name) {
+			t.Errorf("root usage should list subcommand %q, got:\n%s", name, usage)
+		}
+	}
+}
+
+// TestCorpusCommandsPrintUsageOnMissingInput pins that the corpus subcommands
+// (harvest / explain / classify), like rulegraph, print flag usage on stderr
+// when no corpus-input flag is supplied — a consistent usage-error UX rather than
+// a bare error line.
+func TestCorpusCommandsPrintUsageOnMissingInput(t *testing.T) {
+	for _, sc := range []string{"harvest", "explain", "classify"} {
+		var out, errOut bytes.Buffer
+		if err := runMigrate([]string{sc}, &out, &errOut); err == nil {
+			t.Errorf("%s with no inputs should error", sc)
+		}
+		if !strings.Contains(errOut.String(), "Usage:") || !strings.Contains(errOut.String(), "migrate "+sc) {
+			t.Errorf("%s with no inputs should print usage on stderr, got: %q", sc, errOut.String())
+		}
+	}
+}
+
+// TestNormalizeList pins that the --rules normalizer reproduces the legacy
+// stringList semantics on top of cobra's StringSlice accumulation: each element
+// is trimmed and blanks are dropped, so a repeatable + comma-separated flag
+// (which cobra splits into raw elements) accumulates a clean list.
+func TestNormalizeList(t *testing.T) {
+	got := strings.Join(normalizeList([]string{"a.yml", " b.yml", " c.yml ", ""}), "|")
 	if got != "a.yml|b.yml|c.yml" {
-		t.Errorf("stringList = %q, want a.yml|b.yml|c.yml", got)
+		t.Errorf("normalizeList = %q, want a.yml|b.yml|c.yml", got)
 	}
 }
 
@@ -70,8 +150,8 @@ groups:
 	}
 
 	var out, errOut bytes.Buffer
-	if err := run([]string{"--rules", file}, &out, &errOut); err != nil {
-		t.Fatalf("run --rules: %v (stderr: %s)", err, errOut.String())
+	if err := runMigrate([]string{"explain", "--rules", file}, &out, &errOut); err != nil {
+		t.Fatalf("explain --rules: %v (stderr: %s)", err, errOut.String())
 	}
 	got := out.String()
 
@@ -88,8 +168,9 @@ groups:
 
 // TestHarvestThenExplainCorpus drives the composed flow end to end: harvest a
 // corpus from a rules file plus a dashboard (with a Prometheus panel, a nested
-// row, and a Loki panel that is dropped-with-count) to a file, then explain that
-// corpus file. The corpus is deterministic and the explain reads it back.
+// row, and a Loki panel harvested as LogQL) to a file, then explain that corpus
+// file. The corpus is deterministic and the explain reads it back; the LogQL
+// query is carried into the corpus and previewed as real SQL over the logs table.
 func TestHarvestThenExplainCorpus(t *testing.T) {
 	dir := t.TempDir()
 
@@ -129,7 +210,7 @@ groups:
 
 	// harvest → corpus.json
 	var hOut, hErr bytes.Buffer
-	if err := run([]string{"harvest", "--rules", rulesFile, "--dashboards", dashDir, "--out", corpusFile}, &hOut, &hErr); err != nil {
+	if err := runMigrate([]string{"harvest", "--rules", rulesFile, "--dashboards", dashDir, "--out", corpusFile}, &hOut, &hErr); err != nil {
 		t.Fatalf("harvest: %v (stderr: %s)", err, hErr.String())
 	}
 
@@ -144,24 +225,29 @@ groups:
 	if corpus.Version != migrate.CorpusVersion {
 		t.Errorf("corpus version = %d, want %d", corpus.Version, migrate.CorpusVersion)
 	}
-	// 1 rule + 2 prometheus panel targets (top-level + nested row) = 3 queries.
-	if len(corpus.Queries) != 3 {
-		t.Fatalf("corpus queries = %d, want 3: %+v", len(corpus.Queries), corpus.Queries)
+	// 1 rule + 2 prometheus panel targets (top-level + nested row) + 1 Loki panel
+	// = 4 queries; nothing dropped now that the corpus is three-headed.
+	if len(corpus.Queries) != 4 {
+		t.Fatalf("corpus queries = %d, want 4: %+v", len(corpus.Queries), corpus.Queries)
 	}
-	// The Loki panel target is dropped-with-count.
-	if len(corpus.Skipped) != 1 || !strings.Contains(corpus.Skipped[0].Reason, "loki") {
-		t.Fatalf("expected 1 Loki skip, got %+v", corpus.Skipped)
+	if len(corpus.Skipped) != 0 {
+		t.Fatalf("expected 0 skips (Loki panel harvested as LogQL), got %+v", corpus.Skipped)
 	}
+	langs := map[string]int{}
 	for _, q := range corpus.Queries {
-		if q.Lang != migrate.LangPromQL {
-			t.Errorf("query %q lang = %q, want %q", q.Expr, q.Lang, migrate.LangPromQL)
+		if q.Lang == "" {
+			t.Errorf("query %q carries no lang tag", q.Expr)
 		}
+		langs[q.Lang]++
+	}
+	if langs[migrate.LangPromQL] != 3 || langs[migrate.LangLogQL] != 1 {
+		t.Errorf("unexpected lang distribution: %+v", langs)
 	}
 
 	// Harvest is deterministic: a second harvest to a fresh file is byte-identical.
 	corpusFile2 := filepath.Join(dir, "corpus2.json")
 	var h2Out, h2Err bytes.Buffer
-	if err := run([]string{"harvest", "--rules", rulesFile, "--dashboards", dashDir, "--out", corpusFile2}, &h2Out, &h2Err); err != nil {
+	if err := runMigrate([]string{"harvest", "--rules", rulesFile, "--dashboards", dashDir, "--out", corpusFile2}, &h2Out, &h2Err); err != nil {
 		t.Fatalf("harvest (2): %v (stderr: %s)", err, h2Err.String())
 	}
 	data2, err := os.ReadFile(corpusFile2) //nolint:gosec // test-controlled temp path.
@@ -174,7 +260,7 @@ groups:
 
 	// explain --corpus reads the harvested corpus back and dry-runs it.
 	var eOut, eErr bytes.Buffer
-	if err := run([]string{"explain", "--corpus", corpusFile}, &eOut, &eErr); err != nil {
+	if err := runMigrate([]string{"explain", "--corpus", corpusFile}, &eOut, &eErr); err != nil {
 		t.Fatalf("explain --corpus: %v (stderr: %s)", err, eErr.String())
 	}
 	report := eOut.String()
@@ -184,9 +270,18 @@ groups:
 	if !strings.Contains(report, "node_load1") {
 		t.Errorf("explain report should include the nested-row panel query, got:\n%s", report)
 	}
-	// The harvest-time Loki skip is carried into the explain report's skip count.
-	if !strings.Contains(report, "1 skipped") {
-		t.Errorf("explain report should carry the 1 harvest-time skip, got:\n%s", report)
+	// The LogQL panel query (`{app="x"}`) is carried into the corpus (4 queries, 0
+	// skips) and now previews REAL ClickHouse SQL over the logs table — the offline
+	// explainer routes LogQL to the logs schema, so it is no longer reported as
+	// unsupported.
+	if !strings.Contains(report, "4 queries, 0 skipped") {
+		t.Errorf("explain report should report 4 queries and 0 skips, got:\n%s", report)
+	}
+	if strings.Contains(report, "UNSUPPORTED") {
+		t.Errorf("explain report should not mark any query UNSUPPORTED now that LogQL is previewed, got:\n%s", report)
+	}
+	if !strings.Contains(report, "otel_logs") {
+		t.Errorf("explain report should preview the LogQL panel query over otel_logs, got:\n%s", report)
 	}
 }
 
@@ -209,7 +304,7 @@ groups:
 	reportFile := filepath.Join(dir, "report.txt")
 
 	var out, errOut bytes.Buffer
-	if err := run([]string{"explain", "--rules", file, "--out", reportFile}, &out, &errOut); err != nil {
+	if err := runMigrate([]string{"explain", "--rules", file, "--out", reportFile}, &out, &errOut); err != nil {
 		t.Fatalf("explain --out: %v (stderr: %s)", err, errOut.String())
 	}
 	if out.Len() != 0 {
