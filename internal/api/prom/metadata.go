@@ -784,7 +784,7 @@ func (h *Handler) handleSeries(w http.ResponseWriter, r *http.Request) {
 // doing `sum by (service_name)` silently produce empty matrices.
 func (h *Handler) fetchLabelNames(ctx context.Context, start, end time.Time, nowAnchored bool) ([]string, error) {
 	if h.Schema.IsTimeSeries() {
-		return h.fetchLabelNamesMatched(ctx, []string{`{__name__=~".+"}`}, start, end)
+		return h.fetchLabelNamesMatched(ctx, []string{`{__name__=~".+"}`}, start, end, nowAnchored)
 	}
 	sql := h.unionLabelNamesSQL(start, end, nowAnchored)
 	names, err := timeCH(ctx, func() ([]string, error) {
@@ -841,7 +841,7 @@ func (h *Handler) fetchResourceLabelNames(ctx context.Context, start, end time.T
 
 func (h *Handler) fetchLabelValues(ctx context.Context, name string, start, end time.Time, nowAnchored bool) ([]string, error) {
 	if h.Schema.IsTimeSeries() {
-		return h.fetchLabelValuesMatched(ctx, name, []string{`{__name__=~".+"}`}, start, end)
+		return h.fetchLabelValuesMatched(ctx, name, []string{`{__name__=~".+"}`}, start, end, nowAnchored)
 	}
 	if name == model.MetricNameLabel {
 		return h.fetchMetricNameValues(ctx, start, end, nowAnchored)
