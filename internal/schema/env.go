@@ -77,14 +77,6 @@ func DefaultMetricsFrom(get Getenv) (Metrics, error) {
 	}
 }
 
-// timeSeriesDiscoveryLookbackFromEnv parses the optional discovery-lookback
-// override. An unset/whitespace-only value returns 0 so the caller keeps the
-// default; a non-positive or unparseable value is a startup error, mirroring
-// the config package's "must be > 0" duration validation.
-func timeSeriesDiscoveryLookbackFromEnv() (time.Duration, error) {
-	return timeSeriesDiscoveryLookbackFrom(os.Getenv)
-}
-
 func timeSeriesDiscoveryLookbackFrom(get Getenv) (time.Duration, error) {
 	raw := strings.TrimSpace(get(EnvMetricsTimeSeriesDiscoveryLookback))
 	if raw == "" {
