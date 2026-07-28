@@ -13,6 +13,7 @@ import (
 
 	"github.com/tsouza/cerberus/internal/config"
 	"github.com/tsouza/cerberus/internal/migrate"
+	"github.com/tsouza/cerberus/internal/schema"
 )
 
 // withUserinfo returns rawURL with basic-auth userinfo injected, so a test can
@@ -72,23 +73,36 @@ func TestRunVerify_RedactsCredentials(t *testing.T) {
 	}
 	var diag struct {
 		Params struct {
-			RefURL      string `json:"ref_url"`
-			CerberusURL string `json:"cerberus_url"`
+			Backends []struct {
+				Head        string `json:"head"`
+				RefURL      string `json:"ref_url"`
+				CerberusURL string `json:"cerberus_url"`
+			} `json:"backends"`
 		} `json:"params"`
 	}
 	if err := json.Unmarshal(data, &diag); err != nil {
 		t.Fatalf("report JSON did not parse: %v", err)
 	}
-	if !strings.Contains(diag.Params.RefURL, "REDACTED") || !strings.Contains(diag.Params.CerberusURL, "REDACTED") {
-		t.Errorf("report params must carry redacted URLs, got ref=%q cerberus=%q", diag.Params.RefURL, diag.Params.CerberusURL)
+	if len(diag.Params.Backends) != 1 {
+		t.Fatalf("report params must record the one configured lane, got %+v", diag.Params.Backends)
+	}
+	b := diag.Params.Backends[0]
+	if !strings.Contains(b.RefURL, "REDACTED") || !strings.Contains(b.CerberusURL, "REDACTED") {
+		t.Errorf("report params must carry redacted URLs, got ref=%q cerberus=%q", b.RefURL, b.CerberusURL)
 	}
 }
 
 // cfgWithBudget builds a config.Config carrying the default-on per-query sample
-// budget, without touching the process environment.
+// budget AND the default schema shape, without touching the process
+// environment. Both matter: the explainer takes the table names from the config
+// the server built, so a Config carrying only the budget would preview against
+// nameless tables and fail to emit at all.
 func cfgWithBudget() config.Config {
 	var cfg config.Config
 	cfg.ClickHouse.MaxQuerySamples = 5_000_000
+	cfg.Schema = schema.DefaultOTelMetrics()
+	cfg.Logs = schema.DefaultOTelLogs()
+	cfg.Traces = schema.DefaultOTelTraces()
 	return cfg
 }
 

@@ -161,13 +161,40 @@ jobs:
           #     byte-identical no-op.
           # With the killable set covered the bar is RAISED BACK TO 95; the
           # equivalents sit comfortably under it (~97.7%).
+          # Round 13 (2026-07-25, this incident): all four phase4-logql-*
+          # legs below started dying with the same "runner received a
+          # shutdown signal" OOM signature ~20-25 min into every push-to-main
+          # run, 100% reproducible, starting exactly at the commit that
+          # moved internal/logql/dotted_labels.go's implementation AND its
+          # large table-driven test suite into internal/logql/lsyntax
+          # (dotted_labels_test.go went from package logql to package
+          # lsyntax). `scope: ./internal/logql` recurses into every
+          # subdirectory (gremlins walks the whole scope tree), so
+          # internal/logql/lsyntax/*.go was ALREADY being swept into these
+          # four legs — none of the exclude_files regexes below ever
+          # covered lsyntax's own files (ast.go, lexer.go, parser.go, …),
+          # only dotted_labels.go itself (matched by filename regardless of
+          # directory). Once dotted_labels_test.go relocated into package
+          # lsyntax, every covered mutant found anywhere in lsyntax now
+          # forces `go test .../internal/logql/lsyntax` to link and run
+          # that heavier test binary, on every one of the four legs, and
+          # cumulative runner RSS crossed the ubuntu-latest ceiling before
+          # the run finished — the same root cause documented for
+          # dotted_labels.go itself in rounds 4-10 above, just reached via
+          # a different file. Fix: exclude the whole lsyntax subtree
+          # (scope-relative '^lsyntax/', mirroring the phase4-traceql-lower
+          # '^ast/' precedent below) from all four legs, and give lsyntax
+          # its own dedicated phase4-logql-parser / phase4-logql-lsyntax
+          # legs (see below phase4-traceql-parser/-ast) so the package
+          # keeps its mutation coverage instead of losing it.
           - phase: phase4-logql-lower
             scope: ./internal/logql
             efficacy: 95
             workers: 1
             # Mutate only lower.go (~50 KB, the package's largest
-            # source file). Excludes every other logql source.
-            exclude_files: '(binary|detected_level|dotted_labels|literal|label_fns|top_level_columns|range_aggregation|vector_aggregation|lang)\.go$'
+            # source file). Excludes every other logql source plus the
+            # lsyntax subtree (own dedicated legs below).
+            exclude_files: '^lsyntax/|(binary|detected_level|dotted_labels|literal|label_fns|top_level_columns|range_aggregation|vector_aggregation|lang)\.go$|^logpattern/|^(doc|duration|ip|jsonpath|numbytes|pattern_filter|variants)\.go$'
           - phase: phase4-logql-aggregation
             scope: ./internal/logql
             efficacy: 95
@@ -175,30 +202,50 @@ jobs:
             # Mutate range_aggregation.go + vector_aggregation.go +
             # lang.go (~54 KB total). Excludes everything else.
             # Bar at 93 (not 95) — see round-10 rationale above.
-            exclude_files: '(binary|detected_level|dotted_labels|literal|label_fns|top_level_columns|lower)\.go$'
+            exclude_files: '^lsyntax/|(binary|detected_level|dotted_labels|literal|label_fns|top_level_columns|lower)\.go$|^logpattern/|^(doc|duration|ip|jsonpath|numbytes|pattern_filter|variants)\.go$'
           - phase: phase4-logql-other-a
             scope: ./internal/logql
             efficacy: 95
             workers: 1
-            # Mutate binary.go + detected_level.go (~21 KB total).
-            # Round 8's `other-a` (which also included
-            # dotted_labels.go) ran cleanly through these two
-            # files in ~2.5 min before OOMing inside
-            # dotted_labels.go; this slice now stops there.
-            # dotted_labels.go is also excluded globally via
-            # `.gremlins.yaml` (round 10); kept in the per-phase
-            # regex too as belt-and-braces in case gremlins
-            # treats CLI `--exclude-files` as an override rather
-            # than an additional filter.
-            exclude_files: '(lower|range_aggregation|vector_aggregation|lang|literal|label_fns|top_level_columns|dotted_labels)\.go$'
+            # Mutate binary.go + detected_level.go + dotted_labels.go
+            # (~21 KB total). Round 8's `other-a` OOM-killed the runner
+            # inside dotted_labels.go, which is why later rounds carved
+            # it out. That was the runaway-mutant class — now bounded by
+            # --timeout-max — so the file is mutated here again rather
+            # than left uncovered.
+            exclude_files: '^lsyntax/|(lower|range_aggregation|vector_aggregation|lang|literal|label_fns|top_level_columns)\.go$|^logpattern/|^(doc|duration|ip|jsonpath|numbytes|pattern_filter|variants)\.go$'
           - phase: phase4-logql-other-b
             scope: ./internal/logql
             efficacy: 95
             workers: 1
-            # Mutate literal.go + label_fns.go +
-            # top_level_columns.go (~21 KB total). Unchanged from
-            # round 8.
-            exclude_files: '(lower|range_aggregation|vector_aggregation|lang|binary|detected_level|dotted_labels)\.go$'
+            # The catch-all leg: literal.go + label_fns.go +
+            # top_level_columns.go, plus every file no other leg claims
+            # (doc.go, duration.go, ip.go, jsonpath.go, numbytes.go,
+            # pattern_filter.go, variants.go, logpattern/). Those
+            # stragglers used to fall through all four ./internal/logql
+            # legs' regexes, so they were mutated four times over; they
+            # are now excluded from the other three and land here.
+            # A file newly added to internal/logql needs no edit — it is
+            # picked up here automatically, which is why this leg keeps
+            # no positive file list to fall out of sync.
+            exclude_files: '^lsyntax/|(lower|range_aggregation|vector_aggregation|lang|binary|detected_level|dotted_labels)\.go$'
+          - phase: phase4-logql-parser
+            scope: ./internal/logql/lsyntax
+            efficacy: 95
+            workers: 1
+            # Mutate parser.go only (~27 KB, the recursive-descent
+            # LogQL parser — the densest control-flow surface in the
+            # package, same shape as phase4-traceql-parser below).
+            # dotted_labels.go belongs to the phase4-logql-lsyntax leg.
+            exclude_files: '^(ast|binop|dotted_labels|errors|labelfilter|lexer|ops|string)\.go$'
+          - phase: phase4-logql-lsyntax
+            scope: ./internal/logql/lsyntax
+            efficacy: 95
+            workers: 1
+            # Mutate the rest of the lsyntax package (AST node defs,
+            # lexer, label-filter matching, operators, dotted-label
+            # normalisation); parser.go runs in its own leg above.
+            exclude_files: '^parser\.go$'
           # phase4-traceql historically OOM-killed the ubuntu-latest runner
           # (~7 GB RAM) after ~3 minutes. The original monolithic phase
           # contained ~109 timeout-inducing mutants in the recursive-descent
@@ -284,20 +331,41 @@ jobs:
       # when `--threshold-efficacy` is violated in v0.6.0, so we
       # do the gating ourselves against the parsed JSON below).
       #
-      # We consume gremlins via the tsouza/gremlins fork pinned to
-      # v0.6.0-cerberus-sigterm-consume so that in-flight mutants killed by
-      # the runner's SIGTERM at job timeout are recorded as NOT_RUN
-      # (via --on-shutdown-status=not-run) rather than LIVED, which
-      # used to falsely deflate test_efficacy. Upstream PR:
-      # https://github.com/go-gremlins/gremlins/pull/283
+      # We consume gremlins via the tsouza/gremlins fork, which carries two
+      # fixes cerberus needs:
+      #
+      #   --on-shutdown-status=not-run   in-flight mutants killed by the
+      #     runner's SIGTERM are recorded as NOT_RUN rather than LIVED, which
+      #     used to falsely deflate test_efficacy. Upstream PR:
+      #     https://github.com/go-gremlins/gremlins/pull/283
+      #
+      #   --timeout-max                  an absolute ceiling on a single
+      #     mutant's test run. See the `gremlins unleash` step below.
       - name: install gremlins
-        run: go install github.com/tsouza/gremlins/cmd/gremlins@v0.6.0-cerberus-sigterm-consume
+        run: go install github.com/tsouza/gremlins/cmd/gremlins@v0.6.0-cerberus-timeout-max-consume
       # `workers: 0` keeps gremlins' default (runtime.NumCPU()); a
       # non-zero value caps the parallel `go test` fan-out per the
       # comment above the matrix entry.
+      #
+      # MUTANT_TIMEOUT_MAX is the absolute ceiling on a single mutant's test
+      # run. gremlins otherwise derives that timeout as `timeout-coefficient x
+      # the package's baseline test duration`, which scales the leash by how
+      # SLOW a package's tests are — a quantity unrelated to how much damage a
+      # runaway mutant does in that time. A mutant that inverts a scanner's
+      # loop-advance (i++ -> i--) never terminates and allocates per iteration,
+      # so on a slow-baseline package it gets minutes to exhaust the runner's
+      # memory. The OOM killer then reaps the runner agent and the job dies
+      # with no verdict at all, which reads as flake rather than as a missing
+      # bound.
+      #
+      # Do NOT "fix" a recurrence by excluding whichever file the log names:
+      # that relocates the file's runaway mutants into whichever leg still owns
+      # it, and burns real mutation coverage. The ceiling is the fix.
       - name: gremlins unleash
+        env:
+          MUTANT_TIMEOUT_MAX: 15s
         run: |
-          args=(unleash --output gremlins.json --on-shutdown-status=not-run)
+          args=(unleash --output gremlins.json --on-shutdown-status=not-run --timeout-max "$MUTANT_TIMEOUT_MAX")
           if [ "${{ matrix.workers }}" != "0" ]; then
             args+=(--workers "${{ matrix.workers }}")
           fi

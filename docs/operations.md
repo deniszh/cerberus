@@ -10,11 +10,12 @@ model, signals, and scaling.
 > Every `CERBERUS_*` variable, its type, default, and per-area grouping lives
 > there. This page covers how the key knobs interact with the running service.
 
-Every runtime knob is an environment variable read at startup by
-`internal/config/config.go` (the solver knobs by `internal/solver`). An optional
-`cerberus.yaml` may supply file-level defaults, but the `CERBERUS_*` environment
-contract always wins (precedence: env > file > built-in default) — see the
-[configuration-file section in `configuration.md`](configuration.md#configuration-file-optional).
+Every runtime knob is read at startup by `internal/config/config.go` (the solver
+knobs by `internal/solver`), from a `cerberus.yaml` or from the matching
+`CERBERUS_*` environment variable — a file is exactly equivalent to exporting
+the variables it names, and the environment wins where both speak (precedence:
+env > file > built-in default). See the
+[configuration-file section in `configuration.md`](configuration.md#configuration-file).
 The most operationally significant knobs:
 
 - **`CERBERUS_CH_ADDR` / `_DATABASE` / `_USERNAME` / `_PASSWORD`** point cerberus
@@ -174,6 +175,27 @@ against over-routing (Grafana's auto-step makes `rate[5m] @ 15s` hit `F=20`,
 which must NOT route at the default thresholds unless the total expansion is
 spike-class).
 
+**Failure-driven route memo (`CERBERUS_SOLVER_ROUTE_MEMO_ENABLED`, default
+`false`).** The Planner's cost thresholds are static and can misclassify a
+plan whose real, data-dependent cost only shows up at execution time. When
+enabled, `internal/routememo` (see
+[`solver.md`](solver.md#failure-driven-route-memo)) retries a route-A
+dispatch that fails on ClickHouse resource exhaustion once on route B, and
+remembers the outcome against a literal-free fingerprint of the plan's cost
+shape so a later cost-equivalent request routes directly instead of paying
+the same failure again. It is opt-in — like `CERBERUS_CH_OPT_CORPUS_ENABLED`
+and `CERBERUS_EXPERIMENTAL_TS_GRID_RANGE` — so upgrading cerberus never
+silently changes ClickHouse dispatch/resource behavior. Two more knobs tune
+it once enabled:
+
+- **`CERBERUS_SOLVER_ROUTE_MEMO_ENTRY_TTL`** (duration, default: the
+  `internal/routememo` package default of 30 minutes) — how long a recorded
+  verdict is trusted before it ages out. Unset or non-positive leaves the
+  package default in effect rather than disabling the memo.
+- **`CERBERUS_SOLVER_ROUTE_MEMO_REVALIDATION_FRACTION`** (int, default: the
+  package default of 2) — the divisor that places re-validation at the TTL
+  midpoint. Same unset/non-positive-is-a-no-op contract as the TTL knob.
+
 ### Native rate (`timeSeriesRateToGrid`) — auto-enabled on 25.9+
 
 The `ts_grid_range` optimization opts the eligible
@@ -269,6 +291,39 @@ holds on every floor; 26.6 only makes the bounded recursion *faster*. There is
 no correctness floor here (the SQL is 24.8-safe), so it stays a **recommendation,
 not a requirement**: trace-heavy deployments leaning on the structure tab should
 prefer 26.6+, everyone else is unaffected.
+
+### ClickHouse 26.5 — known-defective line
+
+**Do not run cerberus on ClickHouse 26.5.x.** The 26.5 line (reproduced on
+26.5.1 through 26.5.6, and on the chDB build of the same line) carries an
+upstream query-execution regression in the top-K prefilter that backs
+`ORDER BY <sorting-key column> … LIMIT n`: when the same attribute map appears
+in both the `WHERE` predicate and the projection, the prefilter is handed the
+map column where it expects the sort key and the server aborts the query with
+
+```text
+Code: 53. Type mismatch in IN or VALUES section. Expected: DateTime64(9).
+Got: Map: while executing 'FUNCTION __topKFilter(Timestamp) …'
+```
+
+26.4 and earlier are unaffected (the optimisation does not exist), and
+**26.6 fixes it**. The defect is gated on `LIMIT n` with
+`n <= query_plan_max_limit_for_top_k_optimization` (default 1000).
+
+For cerberus the blast radius is the Loki **`/loki/api/v1/detected_fields`**
+endpoint — its peek projects `Body` + both attribute maps while the stream
+selector filters on `ResourceAttributes`, and its default `line_limit` is
+exactly 1000 — so Grafana's Logs Drilldown renders "Fields: 0" and the endpoint
+returns 502 on every request. Sibling surfaces are clear: `/patterns` projects
+the timestamp alongside the body (which sidesteps the prefilter), and the log
+query path filters inside a subquery, so both keep working. Nothing is silently
+wrong — the defect always aborts the query rather than returning bad rows.
+
+Cerberus does not work around this in emitted SQL: the shapes that avoid it do
+so incidentally, so pinning a golden to one would encode an upstream bug as a
+cerberus invariant. The boot-time requirements check instead **warns** when it
+sees a 26.5 server (it does not refuse to start — the rest of the gateway is
+healthy), and the k3d e2e substrate is pinned to 26.6.
 
 ### Prometheus resource-attribute labels
 
@@ -945,6 +1000,24 @@ pays nothing for the gauge/sum arms it doesn't use. This is why a gauge
 named `*_sum`/`*_count` is queryable as its literal name rather than
 silently resolving to a non-existent histogram base and returning empty.
 
+The table above assumes a `__name__` **pinned to a literal** — the shape a
+suffix heuristic can dispatch on. A classic-histogram row is stored under
+its bare base name and exposed on the wire only as the synthetic companion
+series `foo_bucket` / `foo_count` / `foo_sum`, so a matcher that pins one
+of those names is resolved by stripping the suffix. A **regex** (or negated)
+`__name__` matcher has no suffix to strip: applied to the stored
+`MetricName` it would be tested against the base alphabet, which is not the
+alphabet the client is asking about, and no histogram-derived series could
+ever match. The metadata surfaces (`/api/v1/series`, `/api/v1/labels`,
+`/api/v1/label/<name>/values`) therefore evaluate an unpinned `__name__`
+matcher against the **synthetic name set** — the histogram base names in the
+request window, crossed with the companion suffixes the selector lowering
+serves — and re-issue each accepted name as a literal-pinned arm. The
+enumeration is the same one `/api/v1/label/__name__/values` answers from, so
+the names a client can discover and the names a matcher can select are one
+set; and because each arm carries a `MetricName` equality it prunes on the
+primary-key prefix rather than scanning the window's whole name space.
+
 A second axis of resolution is the **separator**. A PromQL `__name__`
 carries only `[a-zA-Z0-9_:]`, but the OTel-CH `MetricName` it must match can
 hold the raw instrument name with **dots** (`k8s.pod.cpu.usage`) or
@@ -1036,6 +1109,37 @@ a raw tag is pushed (release-please-style). The flow:
    A merge that bumped **neither** line publishes nothing — both gates return
    `publish=false`, so an ordinary code/docs merge is a complete no-op.
 
+The job graph on a publishing merge is:
+
+```text
+gate ─▶ preflight ─▶ goreleaser ─▶ release-artifact-migration ─▶ publish ─┬▶ brew-smoke
+                  │                                                       └▶ eol-retire
+                  └▶ chart-release
+```
+
+Each edge is a gate, not a sequence:
+
+- **`preflight`** runs on **both** paths (main and maintenance) whenever either
+  version gate says something would publish. Branch protection alone is not
+  enough even on main: it can only require lanes eligible to *be* a
+  branch-protection check, and the heavyweight push-triggered lanes — notably
+  `migration-e2e` (Layer 14) — are not. So the preflight carries its own
+  **expected set** (`RELEASE_REQUIRED_CHECKS`) and refuses to publish when a
+  required lane posted *no* check-run on the commit. A lane that did not run has
+  not passed.
+- **`goreleaser`** builds and uploads, but leaves the GitHub release a **draft**.
+- **`release-artifact-migration`** re-runs the migration lane
+  (`uses: ./.github/workflows/migration-e2e.yml`) against the image that was just
+  built, asserting the running server reports the released version. The
+  push-triggered run the preflight required proves the *source tree*; this proves
+  the *artifact* — a bad ldflag or Dockerfile drift lives only in the latter.
+- **`publish`** performs the draft→published flip. It is a separate job precisely
+  so everything that validates the built artifact sits before the point of no
+  return.
+- **`brew-smoke`** installs from the tap and smokes the published binary (see
+  below); **`eol-retire`** retires the line that just fell out of the support
+  window.
+
 The two version lines are independent: a chart-only fix (template change, new
 toggle) ships by bumping `version:` alone, and an app-only release bumps
 `appVersion:` (plus a patch to `version:` for the new default image). The
@@ -1053,9 +1157,18 @@ can install the single `cerberus` binary with:
 brew install tsouza/tap/cerberus
 ```
 
+That is also the shortest way to get the `cerberus migrate` CLI onto the
+machine that holds an operator's rules and dashboards, so the migration
+playbook points at it as the default install path — see
+[getting the `cerberus` binary](migration.md#step-1-install-the-binary).
+
 This is wired via the goreleaser `brews:` block (a Homebrew *formula*, not a
 cask, so it installs on Linuxbrew as well as macOS). `skip_upload: auto` means
-`rc.*` prereleases never write a formula — only stable releases publish.
+`rc.*` prereleases never write a formula — only stable releases publish. The
+block pins `directory: Formula`: Homebrew resolves a tap's formulae from
+`Formula/`, `HomebrewFormula/` or the tap root, but goreleaser's `directory`
+defaults to **empty** — the tap root — and `Formula/` is both the conventional
+layout and the path the smoke reads.
 
 Two prerequisites make the push work, and both are one-time:
 
@@ -1065,6 +1178,34 @@ Two prerequisites make the push work, and both are one-time:
    default workflow `GITHUB_TOKEN` **cannot** push to another repo, so this
    secret is mandatory — without it the brew push on the next stable release
    fails.
+
+The `brew-smoke` job closes the loop on both of those prerequisites. It reads the
+tap's `Formula/cerberus.rb` through the API *before* touching `brew`, because a
+deleted `brews:` block or an expired `HOMEBREW_TAP_GITHUB_TOKEN` leaves a stale
+formula that an install would happily consume. A stable release must find the
+formula declaring exactly the version that just shipped; it then installs it and
+asserts `cerberus --version` equals that version and that two offline verbs
+(`migrate schema`, `config-docs -check`) work from the installed binary. A
+prerelease is **not** skipped — it takes the opposite assertion: `skip_upload:
+auto` means an `rc.*` must have written no formula, so a formula declaring the
+prerelease version is a reported regression. The job runs after `publish` because
+`brew install` downloads the release tarball, which 404s while the release is
+still a draft, and it runs on `macos-latest` because the Ubuntu runner image
+ships no Homebrew at all. That the formula (rather than a cask) also installs
+under Linuxbrew is a property of the artifact, not something CI exercises.
+
+`brew-smoke` fires exactly once, inside the release run, which leaves one thing
+uncovered: it cannot re-check an *already-published* release. `rerun-failed-jobs`
+replays the workflow as it existed at the release commit, so a correction to the
+job — a different runner, a different tap path — can never be exercised against
+the release that needed it, and nothing here would notice a formula rotting
+after publish (someone edits the tap, an asset is deleted, a checksum stops
+matching). The `brew-verify` workflow covers that: same `brew-smoke.mjs`, same
+assertions, but `workflow_dispatch` (with an optional bare `version`, defaulting
+to the latest published non-prerelease) plus a weekly cron. It checks out the
+*tag* it is verifying, because `config-docs -check` compares the installed
+binary's config registry against the working tree's `docs/configuration.md` —
+against `main` it would red on unreleased doc drift that is not a defect.
 
 #### Maintenance lines (hotfix backports)
 
@@ -1076,9 +1217,13 @@ main release PR branch shape `release/v1.5.0-chart-0.6.4`). The same per-line
 version gates decide what to publish, and because the gates are
 absence-keyed (tag-absent / OCI-absent, not newest-wins) a hotfix older than the
 latest tag — `v1.4.1` cut after `v1.5.0` — still publishes. A maintenance push
-has no PR gate, so the `preflight` job (`release-preflight.mjs`) re-reads the
-pushed commit's check-runs and refuses to publish unless the commit is the
-branch tip and every required check is settled green.
+has no PR gate at all, so the `preflight` job (`release-preflight.mjs`) adds two
+rules on this path that the main path does not need: the pushed commit must be
+the **branch tip**, and the line must still be **inside the support window**. The
+required-set check is the same on both paths — every lane in
+`RELEASE_REQUIRED_CHECKS` must have posted a green check-run on the commit. That
+is why `migration-e2e.yml` push-triggers on `release/*.x` as well as `main`: a
+required lane that never runs on the branch would block every hotfix release.
 
 ### Release support window / EOL policy
 
@@ -1123,12 +1268,31 @@ source of truth):
   exists (idempotent — an already-absent branch is a clean no-op), with a
   `supportWindowProblem` cross-check before the destructive call; and it is
   **fail-open** — the release has already published, so any deletion failure
-  (token, future protection, network) logs loudly and the step still succeeds,
+  (token, protection, network) logs loudly and the step still succeeds,
   leaving a one-line manual `git push origin --delete release/X.W.x` as the
-  fallback. The job uses `RELEASE_PAT` (fine-grained, `contents:write`) when
-  present and falls back to the default `GITHUB_TOKEN`; both can delete the
-  `release/*.x` branches, which carry no branch protection or ruleset (only
-  `main` is protected).
+  fallback. The job needs `RELEASE_PAT` — see the ruleset note below for why
+  `contents:write` alone is not enough.
+
+The maintenance branches are **not** unprotected. The repository ruleset
+*"release maintenance lines"* targets `refs/heads/release/*.x` and is `active`:
+
+- `deletion` — the branch cannot be deleted.
+- `non_fast_forward` — no force-push; history is append-only.
+- `required_status_checks` — 12 contexts must pass before a backport merges:
+  `check`, `lint`, `forbid-skip`, `probe`, `roundtrip (promql)`,
+  `roundtrip (logql)`, `roundtrip (traceql)`, `chart-validate`, `coverage`,
+  `mutation`, `profile`, and
+  `property (PromQL + LogQL + TraceQL, rapid N=500)`.
+
+There is no `creation` rule, so cutting a **new** line (`git push origin
+v1.11.1^{}:refs/heads/release/1.11.x`) needs no bypass. The single bypass actor
+is the `admin` RepositoryRole in `always` mode, which is why `eol-retire` needs
+`RELEASE_PAT`: an admin-owned PAT inherits the admin role and bypasses the
+`deletion` rule (GitHub records this as `Bypassed rule violations`), whereas the
+default `GITHUB_TOKEN` acts as `github-actions[bot]` — write, never admin — and
+is refused. The required-check set is deliberately lighter than `main`'s: the
+heavy substrate lanes (`compatibility/*`, `compose-smoke`, `dashboard`) are not
+gated on maintenance lines, because a backport must stay cheap enough to ship.
 
 EOL retirement never unpublishes anything: the `v<major>.<minor>.*` git tags and
 their GitHub Releases — and the already-pushed images, charts, and binaries —

@@ -3,7 +3,7 @@
 This is the design for the scheduled end-to-end lane that turns every one of
 the 26 migration user-stories into an executable scenario, `MIG-01 … MIG-26`.
 It sits above [Layer 13](test-strategy.md#layer-13--live-stack-chaos-real-faults)
-in the [13-layer test map](test-strategy.md) as the most-realistic, slowest
+in the [14-layer test map](test-strategy.md) as the most-realistic, slowest
 layer — it asserts an **operator-workflow** contract (the journey a team takes
 to move onto cerberus) rather than a code contract.
 
@@ -48,34 +48,40 @@ document.
 
 ## 2. The `cerberus migrate` CLI surface this lane drives
 
-Every scenario composes only the merged CLI. There are **seven subcommands**
-(`harvest`, `explain`, `classify`, `rulegraph`, `verify`, `inventory`, `gate`)
-plus a root `--schema` flag. The exact flags each scenario relies on:
+Every scenario composes only the merged CLI. There are **eight subcommands**
+(`harvest`, `explain`, `classify`, `rulegraph`, `verify`, `inventory`, `gate`,
+`schema`). The exact flags each scenario relies on:
 
-| Command                      | Flags this lane uses                                                                                                                                                                    | Output                                                      | Network               |
-| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- | --------------------- |
-| `cerberus migrate harvest`   | `--rules <paths/globs>`, `--dashboards <dir>`, `--out <file>`                                                                                                                           | corpus JSON (stdout or `--out`)                             | offline               |
-| `cerberus migrate explain`   | `--corpus <file>` (or `--rules`/`--dashboards`), `--out <file>`                                                                                                                         | text explain report; no `--json`                            | offline               |
-| `cerberus migrate classify`  | `--corpus <file>` (or `--dashboards`), `--json`, `--out <file>`                                                                                                                         | classification ledger                                       | offline               |
-| `cerberus migrate rulegraph` | `--rules <paths/globs>`, `--corpus <file>`, `--json`, `--out <file>`                                                                                                                    | dependency graph                                            | offline               |
-| `cerberus migrate verify`    | `--corpus <file>`, `--ref <url>`, `--cerberus <url>`, `--ref-token`, `--cerberus-token`, `--start`, `--end`, `--step`, `--tolerance <eps>`, `--json`, `--report <file>`, `--out <file>` | parity report; non-zero exit on divergence                  | live (two backends)   |
-| `cerberus migrate inventory` | `--source <url>`, `--top <n>`, `--window <dur>`, `--json`, `--out <file>`                                                                                                               | inventory (stdout or `--out`)                               | live (one Prometheus) |
-| `cerberus migrate gate`      | `--verify`, `--classify`, `--inventory`, `--rulegraph`, `--json`, `--out <file>`                                                                                                        | fold decision; non-zero exit on a blocking stage            | offline               |
-| `cerberus migrate schema`    | *(no flags; reads `CERBERUS_*`)*                                                                                                                                                        | `CREATE` statements from `CERBERUS_*` env                   | offline               |
+| Command                      | Flags this lane uses                                                                                                                                                                                                                                                | Output                                                      | Network                               |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- | ------------------------------------- |
+| `cerberus migrate harvest`   | `--rules <paths/globs>`, `--dashboards <dir>`, `--out <file>`                                                                                                                                                                                                       | corpus JSON (stdout or `--out`)                             | offline                               |
+| `cerberus migrate explain`   | `--corpus <file>` (or `--rules`/`--dashboards`), `--out <file>`                                                                                                                                                                                                     | text explain report; no `--json`                            | offline                               |
+| `cerberus migrate classify`  | `--corpus <file>` (or `--dashboards`), `--json`, `--out <file>`                                                                                                                                                                                                     | classification ledger                                       | offline                               |
+| `cerberus migrate rulegraph` | `--rules <paths/globs>`, `--corpus <file>`, `--json`, `--out <file>`                                                                                                                                                                                                | dependency graph                                            | offline                               |
+| `cerberus migrate verify`    | `--corpus <file>`, one pair per head (`--ref`/`--cerberus`, `--ref-loki`/`--cerberus-loki`, `--ref-tempo`/`--cerberus-tempo`) + their `-token` / `-org-id` variants, `--start`, `--end`, `--step`, `--tolerance <eps>`, `--json`, `--report <file>`, `--out <file>` | parity report; non-zero exit on divergence                  | live (2 backends per configured head) |
+| `cerberus migrate inventory` | `--source <url>`, `--top <n>`, `--window <dur>`, `--json`, `--out <file>`                                                                                                                                                                                           | inventory (stdout or `--out`)                               | live (one Prometheus)                 |
+| `cerberus migrate gate`      | `--verify`, `--classify`, `--inventory`, `--rulegraph`, `--json`, `--out <file>`                                                                                                                                                                                    | fold decision; non-zero exit on a blocking stage            | offline                               |
+| `cerberus migrate schema`    | *(no flags; reads `CERBERUS_*`)*                                                                                                                                                                                                                                    | `CREATE` statements from `CERBERUS_*` env                   | offline                               |
 
 Two capability facts shape the scenarios below and are the reason several cells
 differ from a naive reading:
 
-- **`verify` is strictly two-way.** It takes exactly `--ref` and `--cerberus`
-  and diffs their results. There is no third-backend / oracle leg. Any scenario
-  that wants a semantic oracle for a non-Prometheus source composes **two
-  two-way runs** feeding both backends identical synthetic data (see
+- **`verify` is strictly two-way per head.** Each head lane takes exactly one
+  reference backend and one cerberus endpoint and diffs their results; a run may
+  configure up to three such lanes (`prom`, `loki`, `tempo`) but never a third
+  backend *within* a lane. There is no oracle leg. Any scenario that wants a
+  semantic oracle for a non-Prometheus source composes **two two-way runs**
+  feeding both backends identical synthetic data (see
   [section 5](#5-comparison-modes--the-honesty-contract)).
 - **`verify --tolerance` is a single flat absolute epsilon.** It is the
-  definition of "the same float", not a counter-aware or downsample-aware mode.
-  A structural, counter-aware long-range delta (downsampling) therefore cannot
-  live inside `verify`; it needs a dedicated harness comparator outside the
-  zero-diverge gate.
+  definition of "the same float", not a counter-aware or downsample-aware mode,
+  and it is shared by every head lane so no lane can be judged loosely out of
+  view. It has no per-shape sibling: a log line, a stream label set, a trace ID,
+  a span set and a timestamp have no float axis, so those are compared exactly.
+  A structural,
+  counter-aware long-range delta (downsampling) therefore cannot live inside
+  `verify`; it needs a dedicated harness comparator outside the zero-diverge
+  gate.
 
 > **Harness comparator — reuse, don't reinvent.** The verify-tier scenarios
 > drive the shipped `verify` command, whose differential engine is
@@ -98,13 +104,181 @@ No Docker, no network, no ClickHouse — air-gap-faithful, seconds to run. Drive
 (the pure aggregator). Cheap enough that it *may* also run per-PR later, but it
 ships informational-first.
 
-**Tier 1 — dual-backend compose.** `docker-compose.dual.yml`: reference
-**Prometheus** (scrapes synthetic exporters) **+ OTel collector**
-(clickhouseexporter → the OTel-shaped tables cerberus reads) **+ ClickHouse +
-cerberus**, both fed the *same* synthetic sources over an overlapping dual-write
-window. This is the only place ground truth exists for a differential diff.
-Drives `inventory` (probe live Prometheus), `verify` (diff both backends), and
-the live half of schema/label/histogram/retention validation.
+**Tier 1 — dual-backend compose.**
+`test/e2e/migration/tiers/tier1-dual/docker-compose.dual.yml`: reference
+**Prometheus** + reference **Loki** + reference **Tempo**, alongside an **OTel
+collector** (clickhouseexporter → the OTel-shaped tables cerberus reads) **+
+ClickHouse + cerberus**. All three signals live in one stack because an
+unconfigured head is a *blocking* verify verdict: a metrics-only substrate
+fails the moment the corpus carries one LogQL or TraceQL query. cerberus serves
+all three heads on one address, mirroring the operator journey where every
+`--cerberus*` URL is the same endpoint and only the `--ref*` URLs differ.
+
+Both sides are fed the *same* fixture over one window: the seeder builds one
+in-memory fixture and writes it twice — direct `INSERT` into ClickHouse, and
+push into each reference backend. This is the only place ground truth exists
+for a differential diff. Drives `inventory` (probe live Prometheus), `verify`
+(diff both backends), and the live half of schema/label/histogram/retention
+validation.
+
+Two roles are split, not merged. The collector's clickhouseexporter
+(`create_schema: true`) is the **sole schema authority** — cerberus runs with
+auto-create off, so its readiness probe is a live drift detector between the
+exporter's table names and cerberus's read-side defaults. The seeder owns
+**data only**, and waits for the exporter's tables before it inserts.
+
+The reference Loki and Tempo configurations are the compatibility harnesses'
+own files, bind-mounted read-only: the tree holds exactly one reference config
+per signal, so no second definition exists to drift. The reference image tags
+are likewise single-sourced — the compatibility compose files are the pin site,
+tier-1 restates them, and `test/regression/fork_version_skew_test.go` asserts
+the restatement is byte-identical, which transitively binds tier-1 to the
+`go.mod` parser versions. The ClickHouse tag tracks `quickstart_clickhouse`
+rather than `chdb_substrate`: the migration lane models the deployment surface
+an operator runs, not the SQL-parity substrate the chDB suites run on
+(asserted by `.github/scripts/clickhouse-version-sync.mjs`).
+
+### 3.0. Which cerberus the lane proves
+
+Every tier job resolves its cerberus through one module,
+`.github/scripts/migration-artifact.mjs`, before any scenario runs. Two workflow
+inputs travel together and decide the answer:
+
+| `cerberus_image` | `expect_version`   | What the lane proves                                                                                                                   |
+| ---------------- | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
+| unset            | unset              | **This tree.** The CLI is `go build`-ed from source; the compose stacks run `cerberus:migration-tier1`, built from `Dockerfile.local`. |
+| a tag            | that tag's version | **That artifact.** The image is pulled, the CLI is `docker cp`-ed out of it, and the compose stacks run the same image.                |
+| one of the two   | —                  | An error.                                                                                                                              |
+
+A half pair is rejected rather than defaulted, because the failure it produces
+is invisible: the job would build from source while its name, its logs, and the
+roll-up all say it exercised a released artifact.
+
+The CLI comes **out of the image** rather than out of a release tarball, so on
+the artifact path the binary the scenarios exec and the server the stack answers
+from are the same bytes. A tarball would leave the two free to diverge, and the
+30 scenarios would pass across a mixed pair.
+
+Whatever binary the module produced is then held to a version stamp before the
+lane proceeds: it runs `--version`, requires exit 0 and exactly one non-empty
+line, and string-compares the result. The three build paths stamp differently by
+construction, which is what makes the comparison a real discriminator:
+
+| Build                                      | Stamp               | Read back by               |
+| ------------------------------------------ | ------------------- | -------------------------- |
+| `go build ./cmd/cerberus` (no ldflags)     | `dev`               | `lib.SourceBuildVersion`   |
+| `Dockerfile.local` (`-X main.Version=e2e`) | `e2e`               | `lib.LocalImageVersion`    |
+| goreleaser                                 | the release version | the `expect_version` input |
+
+The Go side reads the same stamps from `test/e2e/migration/lib/provenance.go`.
+`lib.BuildCerberus` probes the CLI it hands each tier suite, and the tier-1
+substrate test probes the *server* over `GET /info`, so the two halves of the
+stack are checked independently — on a from-source run they legitimately
+disagree (`dev` CLI, `e2e` server), and only the artifact path collapses them
+onto one version. `CERBERUS_EXPECT_VERSION` is therefore exported only on the
+artifact path; on the source path each half falls back to its own stamp.
+
+The stacks are pinned so nothing can quietly rebuild over the artifact under
+test. `docker-compose.dual.yml` declares `image: ${CERBERUS_IMAGE:-cerberus:migration-tier1}`
+with `pull_policy: never`, and the `up` recipes carry no `--build`: the image is
+put into the daemon exactly once, by `just migration-cerberus-image` (which
+builds the local tag from `Dockerfile.local` or pulls anything else), before
+`up` runs. A missing image aborts `up` loudly instead of silently recompiling
+whatever tree the runner is holding. `test/regression/migration_tier1_test.go`
+pins every copy of the tag and every copy of the stamps equal, and pins the
+resolver step into all three tier jobs.
+
+### 3.1. The all-signal seeder
+
+`test/e2e/migration/cmd/seed` builds one in-memory fixture from an archetype's
+data declaration and writes it four times over: batch `INSERT` into
+`otel_metrics_{gauge,sum,histogram}`, `otel_logs` and `otel_traces`; snappy
+`prompb` remote-write into reference Prometheus; `/loki/api/v1/push` into
+reference Loki; OTLP/gRPC into reference Tempo. Every writer consumes the same
+Go values, so no timestamp, value or label is ever re-derived per backend.
+
+Its first action is one OTLP warm-up record per signal, sent to the collector
+under names no corpus query selects. That makes table creation unconditional
+rather than dependent on the exporter's start-time behaviour; the seeder then
+polls for all six `otel_*` tables against a hard deadline before it writes a
+single fixture row. Nothing in the seeder creates a table.
+
+The fixture carries exactly one deliberate asymmetry between the two sides:
+reference Prometheus additionally receives `seed.PreIngestWindow` of gauge
+history ending one sample step BELOW the first ClickHouse row, on the fixture's
+own label sets and its own grid. That models the operator's incumbent having
+recorded since long before ClickHouse ingest was switched on, and it is what
+gives MIG-23's ingest-start boundary two distinguishable sides to be measured
+against — without it both backends are equally empty below the boundary and the
+split-read story compares two empty answers. It is written first, because
+reference Prometheus rejects an out-of-order sample outright, and it is written
+to the incumbent only, because ClickHouse's earliest row IS the boundary. No
+lane query can reach it: the earliest instant any of them reads is
+`verify_start`, and the deepest lookback a corpus range selector may carry
+bottoms out exactly at `seed_start` (pinned offline by
+`test/regression/migration_tier1_test.go`).
+
+**Determinism.** Five devices, and the fixture is byte-identical run to run
+apart from its offset from the epoch:
+
+- one RNG, seeded with a fixed value and consumed in a fixed order;
+- cardinality declared in `fixture.json`, never derived from a counter — the
+  metric label sets are a real CROSS JOIN of the service and status-code lists,
+  because a correlated `index % len` derivation collapses
+  `len(services) × len(codes)` series into `len(services)`;
+- trace and span identifiers hashed from `(service, trace index, span index)`;
+- ClickHouse `Map` columns written in sorted key order, because the driver
+  otherwise serialises a Go map in randomised iteration order and the same
+  logical label set lands under two different stored representations;
+- a rolling anchor truncated to the step grid. One anchor serves all three
+  signals: cross-signal correlation needs the three inside one window, and a
+  fixed date is unusable because Tempo's live store clamps span timestamps
+  outside its ingestion slack and the clamped block metadata makes search
+  return nothing.
+
+**Ingestion skew** is closed by two mechanisms answering two different
+questions. *Closed-window querying* answers "do both sides cover the same
+interval?": the seeder publishes a manifest carrying
+`[verify_start, verify_end]` and the step, and the lane reads its window from
+there instead of one ending at `now`. `cerberus migrate verify`'s own
+`--start -1h --end now` defaults are untouched — a real operator legitimately
+wants a live window against their own Prometheus. *Metric-driven readiness
+gates* answer "has the reference finished ingesting?": Loki is flushed
+synchronously and then gated on an empty flush queue, zero in-memory chunks, a
+chunks-flushed delta of at least one per pushed stream and a fresh TSDB index
+upload, all in a single poll; Tempo on a completed live-store block that the
+querier's blocklist has picked up *and* `/api/search` returning, per service,
+exactly the trace identities this run pushed — the live store cuts blocks on
+second-scale timers, so the block counters say nothing about whether the whole
+fixture is searchable, which is the only question the lane goes on to ask;
+Prometheus — whose remote-write receiver has
+no flush stage — data-side, on an instant query returning exactly the declared
+series count with its last sample exactly at the anchor. Every gate is bound to
+the payload this run produced rather than to an absolute counter. Only the reference
+side needs a gate: cerberus reads ClickHouse directly, so its visibility is
+bounded by the `INSERT` round-trip.
+
+The gates carry no percentage floors, no cardinality tolerances, no latches and
+no retry-then-continue. A missing upstream metric never makes a gate pass: a
+signal asserted `== 0` is a hard error when absent, because coercing it to zero
+would satisfy the condition, while a signal asserted `>= n` reads as "not yet"
+and keeps the gate waiting until it fails with the un-observed metric named.
+
+**Proof.** `test/e2e/migration/tier1_parity_test.go` rebuilds the fixture
+in-process from the same declaration and the manifest's window, then compares
+each side against that oracle independently — never one side's length against
+the other's, which two empty results satisfy. It asserts the metric matrices
+group-for-group and sample-for-sample with no tolerance (every fixture value is
+a whole number or a negative power of two, so the arithmetic is exact), the log
+entries timestamp-and-line exact, and the trace-search results as 16-byte trace
+identities, with each backend's wire rendering asserted separately — reference
+Tempo strips leading zeros from trace-id hex, and cerberus emits the canonical
+fixed-width form the spec requires, so the difference is pinned rather than
+normalised away. A negative control runs last: it injects a series scaled far
+beyond any float tolerance into the ClickHouse side and requires the comparison
+to observe the disagreement at every step, and the other services to stay
+identical. Without it, "both sides agree" would also be the reading of a
+harness that had silently stopped comparing anything.
 
 **Tier 2 — ruler tier.** The Tier-1 stack **+ a real query-only external
 ruler** (a Prometheus/Thanos ruler in rule-eval-only mode, or Grafana-managed
@@ -184,7 +358,7 @@ The lane exists to tell the truth about a migration, so it inherits every
 no-escape-hatch rule the rest of cerberus enforces. The apparent tension
 between "diverge count must reach zero" and "histogram/downsample tolerance" is
 resolved by making the comparator explicit per scenario. There are exactly
-three comparison modes, and no scenario mixes them silently:
+seven comparison modes, and no scenario mixes them silently:
 
 1. **Exact parity — `cerberus migrate verify`, diverge count zero.** The default
    `--tolerance` is a *tiny* absolute epsilon: it is the definition of "the same
@@ -217,6 +391,71 @@ three comparison modes, and no scenario mixes them silently:
    `verify` gate**. It is not an allow-list: the accepted band is declared up
    front from the aggregation math, and any excursion beyond it fails.
 
+4. **Entry-multiset equality — LogQL log streams.** A log result is not a matrix
+   and has no float axis, so no epsilon applies to it at all. Two backends agree
+   when, for every `(stream label set, nanosecond timestamp, log line)` triple,
+   both returned it the same number of times, over the part of the window both
+   fully cover. Multiplicity is compared, not collapsed: a line returned once by
+   one backend and twice by the other is a real double-emit, and a set comparison
+   would hide it. Order is excluded from the *definition* of equality — not
+   tolerated — because it is provably non-informative on at least one side, and
+   `verify` says so with the count of entries that statement covers. This is
+   `cerberus migrate verify` under the same zero-diverge rule as mode 1.
+
+5. **Two-regime trace-set parity — TraceQL searches.** A search result is a set
+   of trace summaries with no float axis, so no epsilon applies to it either.
+   When neither backend hit the request limit, both answered completely and
+   equality is exact trace-ID set equality plus exact field equality on every
+   returned summary — including `durationMs`, which is an integer millisecond
+   count on both sides and is therefore compared with `==` rather than through
+   an epsilon that would be exact equality wearing a tolerance's clothes. When
+   either backend hit the limit, its result is a prefix of a ranking neither wire
+   contract fixes, so membership is *undecidable* and is reported as such with
+   both side counts and the exact residue; every trace both backends returned is
+   still field-diffed, so a field bug is never masked by truncation. Order is not
+   a compared dimension in either regime. This is `cerberus migrate verify` under
+   the same zero-diverge rule as mode 1.
+
+6. **Structural span-set equality — trace-by-id.** A trace is a set of spans,
+   not a sequence and not a batch layout, so span order and the resource/scope
+   batch partition a backend happens to render it in are never compared. Two
+   backends agree on a trace when they return the same span-ID set, the same
+   total span count (so a duplicate span on either side surfaces rather than
+   silently collapsing), and, for every span, the same name, kind, parent,
+   start, duration and status, plus the same attribute KEY set. An attribute's
+   VALUE is compared only when its type round-trips deterministically through
+   the OTel-CH string-map carrier (string, int, bool); a double/array/kvlist/
+   bytes value is counted, never diffed, but its KEY is still compared, so a
+   genuinely missing attribute is still caught. There is no top-level corpus
+   entry for this mode — no query language names a trace ID — so every
+   trace-by-id fetch is DERIVED from a trace-search result: one fetch per trace
+   ID both backends returned, bounded per search so a corpus of broad searches
+   cannot turn one run into thousands of round-trips. This is
+   `cerberus migrate verify` under the same zero-diverge rule as mode 1, judged
+   against evidence the run itself derives rather than the corpus supplies.
+
+7. **Tag/label set equality — discovery, asymmetric on cardinality.** Tag-name
+   and tag-value enumeration is set equality, scoped where the wire contract
+   scopes it (Tempo's v2 tag-names surface is diffed per scope — resource,
+   span, intrinsic — rather than as one flat set), but the two directions of
+   "present on one side only" are not judged the same way. A tag or value the
+   reference has but cerberus does not is always a real divergence: cerberus's
+   own enumeration is one unbounded ClickHouse `DISTINCT`, complete-or-errored
+   by construction, never silently capped. A tag or value cerberus has but the
+   reference does not is declared UNDECIDABLE, never diffed: both Tempo and
+   Loki cap discovery cardinality server-side and return 200 with a
+   silently-truncated set when the cap trips, and neither wire response names
+   whether that happened, so this direction cannot be told apart from a real
+   cerberus over-report. It is named by count, not silently dropped. A
+   reference response the reference ITSELF reports as partial is a second,
+   separate exception, declined by name with both job counts rather than
+   diffed against cerberus's complete answer. These probes are
+   corpus-ANCHORED rather than harvested: an unfiltered tag-name enumeration
+   runs once per head the corpus touches, and a tag-VALUE probe runs once per
+   distinct label or attribute key that head's own queries reference. This is
+   `cerberus migrate verify` under the same zero-diverge rule as mode 1 for
+   every dimension it can judge.
+
 **Alert-firing parity is eval-interval-quantized (MIG-18).** Two independent
 rulers on independent evaluation schedules produce sub-interval fire/resolve
 skew that is not a cerberus artifact. The comparator quantizes fire/resolve
@@ -224,6 +463,49 @@ timestamps to the shared evaluation interval; that quantization is the correct
 definition of "fired at the same evaluation", not an allow-list. Under it, the
 multi-window multi-burn-rate SLO deltas must hold zero across the **full bake
 window**, not a spot check.
+
+**A zero diverge count is necessary, not sufficient — the run must have compared
+something.** Every mode above defines what "equal" means; none of them says
+anything about a query that produced nothing to compare. Two empty matrices are
+equal, a lane whose backend rejected every query has no disagreements to report,
+and a corpus whose every entry is out of scope has no queries at all — all three
+would read as a clean zero-diverge run. `verify` therefore counts the *comparison
+units it actually diffed* per `(head, result shape)` family — series for a matrix,
+log entries for a stream, traces for a search — and both `verify` and `gate`
+refuse a run that replayed
+nothing, or a family that replayed units and compared none of them. The split is
+per family, not per head, because one lane judges more than one shape and a
+family's evidence must not vouch for its sibling's absence. Treating absence
+of evidence as parity would be the largest allow-list of all: one that covers
+every query at once.
+
+**A dimension that cannot be compared is named and counted, never ignored.** Two
+backends sometimes make no wire-contract promise about something — the order of
+entries within a log stream, the members of a truncated result below its
+boundary, which matched spans survive a spans-per-set cap. The honest answer is
+neither to diff it (manufacturing a divergence
+that means nothing) nor to drop it silently. `verify` reports each such dimension
+as a **limitation**: a code, the exact count of comparison units it covers, and
+a sentence stating what was and was not judged. It is the opposite of an
+allow-list — it widens no definition of equality and suppresses no difference —
+and it cannot green-light anything, because a limitation that swallowed a whole
+result leaves the evidence counter at zero and the run blocks.
+
+**A truncated trace search is undecidable, not tolerated.** A TraceQL search
+returns trace summaries in a ranking neither backend's wire contract fixes, so
+once a limit truncates the result two correct backends may legitimately return
+different subsets. Mode 5 splits on exactly that: under the limit both answers
+are complete and set equality is a real assertion; at the limit no interior is
+provable, so membership gets a verdict of its own — `undecidable` — carrying both
+side counts and the residue, rather than a claim in either direction. Undecidable
+is non-blocking on its own and can green-light nothing: the family's evidence
+counter is the traces actually field-diffed, so a search whose overlap is empty
+compares zero traces and blocks like any other dead family. Inventing a tolerant
+overlap threshold — "call it equal if 90% of the IDs match" — would be an
+allow-list wearing a comparator's clothes, and asserting exact set equality
+across a truncated pair would manufacture a permanent false divergence that an
+operator learns to ignore. Neither is a definition of equality; the two-regime
+rule is.
 
 **No three-way `verify`.** For a non-Prometheus source (VictoriaMetrics, a SaaS
 export) the semantic oracle is a **reference Prometheus fed the same synthetic
@@ -238,10 +520,11 @@ performed, by the lane.
 ## 6. Story → scenario map
 
 Scenario ids track the story order. The **Tier(s)** column lists every tier a
-scenario's PASS assertion needs; a split-tier scenario (MIG-10, MIG-14, MIG-26)
-declares two, and the manifest schema in [section 6.1](#61-harness-shape)
-carries a tier **list**, not a single tier. A scenario is never downgraded to a
-cheaper tier to make it pass ([section 6.2](#62-honesty-guardrails)). Every CLI
+scenario's PASS assertion needs; a split-tier scenario (MIG-10, MIG-13, MIG-14, MIG-26)
+declares two, and carries one tagged `Scenario` per tier
+([section 6.1](#61-harness-shape)) rather than a single tier. A scenario is
+never downgraded to a cheaper tier to make it pass
+([section 6.3](#63-honesty-guardrails)). Every CLI
 cell uses only the verified flags from [section 2](#2-the-cerberus-migrate-cli-surface-this-lane-drives).
 
 ### ASSESS scenarios
@@ -263,6 +546,71 @@ cell uses only the verified flags from [section 2](#2-the-cerberus-migrate-cli-s
 | MIG-08 | 1       | replay heaviest harvested queries at production QPS; fault-inject via `docker compose kill/pause/stop` on CH / cerberus / collector         | widest-window × highest-cardinality queries from the kube-prometheus-stack + Thanos corpora; loaded CH | Any query tripping a resource-bound guard or Go-side result-buffering OOM is listed; `query.maxSamples` + result-buffering bound proven to stop one heavy range query OOMing the gateway; p50/p95/p99 + memory captured; a `docker compose kill` shows graceful degradation + a working datasource-flip rollback. |
 | MIG-09 | 2       | stand up query-only ruler → cerberus HTTP → CH; assert recorded series selectable via cerberus                                              | Tier-2 shadow ruler + dead-end Alertmanager; a small recording+alerting rule set                       | Ruler evaluates rules against cerberus and lands recording-rule output back into CH; those recorded series become selectable through cerberus; the shadow ruler fires into a null receiver (computes, never pages); the full loop validated in-lab.                                                               |
 
+**What MIG-08's shipped scenario does not yet reach.** The Tier-1 scenario
+asserts the fault-injection and rollback half of that PASS cell — a paused
+ClickHouse is refused inside cerberus's own per-query wall-clock cap, with a
+named error envelope, measurably slower than the healthy p50/p95/p99 the same
+query just recorded, while the reference Prometheus still serves the identical
+series set and cerberus recovers it on resume. Five clauses of the cell are
+outside what it exercises, and none of them is retired by it: no memory figure
+is captured beside the latencies; neither `query.maxSamples` nor the Go-side
+result-buffering bound is proven to stop a heavy range query exhausting the
+gateway; the fault is `docker compose pause` only, so `kill` and `stop` — and
+with them a hard process death rather than a freeze — stay unexercised, as do
+faults injected at cerberus and the collector rather than at ClickHouse; the
+heaviest query is synthesised from the archetype's own fixture declaration
+instead of drawn from the harvested corpus, so "heaviest harvested at
+production QPS" is a replay of one wide, high-churn range query at bounded
+concurrency; and the `prometheus-thanos` corpus half has no seeded Tier-1
+fixture, so only `kube-prometheus-stack` is soaked. Each remains owed by
+MIG-08, not reassigned and not dropped.
+
+#### How MIG-06 and MIG-07 discharge those PASS assertions, and what they cannot reach
+
+MIG-06 does not stop at "a row landed in the declared table". The columns that
+CARRY each type are read back off the landed row and compared against what the
+push declared: `AggregationTemporality` and `IsMonotonic` for the counter, the
+explicit bounds and per-bucket counts for the classic histogram, the
+scale/offset/counts triple for the exponential one, and the pre-computed
+quantile pairs for the summary. Every probe — including the "landed nowhere
+else" one, which waits past the exporter's own flush interval before
+concluding, so a later-flushing duplicate cannot hide behind the right-table
+row appearing first — is scoped by a per-run resource attribute rather than by
+a global row count, so a second run against a live stack cannot go red for a
+reason that has nothing to do with the bridge. `cerberus migrate explain` then
+supplies the touched-table half from the other side: the set of physical tables
+it names for the shapes' read queries must equal the set the rows were actually
+located in.
+
+**Stated limit (MIG-06).** That explain comparison covers the four shapes
+cerberus's PromQL read path can reach. The summary is excluded: the read path
+has no route to `otel_metrics_summary` at all, so no expression could make
+explain name that table. The summary's landing and its type are asserted by the
+direct ClickHouse probe alone.
+
+MIG-07 enumerates the scrape meta-metric set from the REFERENCE path
+(`/api/v1/label/__name__/values` under the shared target's selector) and diffs
+it against the collector path's own enumeration, rather than spot-checking
+names the harness already knows — what a Prometheus release synthesises for a
+target is its own decision, so the reference path is the oracle. The label
+difference between the two paths must be exactly the named OTel translation —
+`job` → `service.name`, `instance` → `service.instance.id` — values included,
+which is why both paths address the target as `prometheus:9090`; any other
+reference-path label absent under the collector path is listed and fails. The
+surviving `_bucket` layout is compared as parsed bucket edges (a formatting
+convention for `1` or `+Inf` is not part of a layout), and the quantile is
+parsed — NaN, infinities and non-positive values rejected — then diffed against
+the reference Prometheus's OWN `histogram_quantile` over the same target within
+an epsilon derived live from that shared layout: the narrowest finite bucket
+width, which is the resolution `histogram_quantile` itself has.
+
+**Stated limit (MIG-07).** The collector path additionally carries the
+prometheusreceiver's own scrape-target resource attributes (the target's
+address and scheme), whose attribute names track the semantic conventions of
+the collector release in use. Those are additive context rather than a lost
+series, so the assertion pins the loss direction and the translated values, and
+does not pin the additive set by name.
+
 ### VALIDATE scenarios
 
 | ID     | Tier(s) | CLI                                                                                          | Fixtures                                                                                                                                                | PASS assertion                                                                                                                                                                                                                                                                                         |
@@ -270,28 +618,112 @@ cell uses only the verified flags from [section 2](#2-the-cerberus-migrate-cli-s
 | MIG-10 | 0, 1    | `cerberus migrate schema` (render), then diff vs live CH `SHOW CREATE`                       | `CERBERUS_SCHEMA_*` env matrix incl. an override case                                                                                                   | Rendered `CREATE` = the schema cerberus reads; diff vs collector-created tables lists every missing/renamed column/table; each deviation is resolved by a documented `CERBERUS_SCHEMA_*` override or flagged a blocker; schema application stays a deliberate human step.                              |
 | MIG-11 | 1       | cerberus `/api/v1/series`, `/label/<n>/values`, `sum by (…)` replays                         | already-otel + kube-prometheus-stack seeds exercising `job`/`instance` ↔ `service.name`/`service.instance.id`, dots→underscores, `_total`/unit suffixes | Resource attributes map to the Prometheus label names/values queries expect; `sum by (namespace)` groups correctly; template vars resolve; alert label-sets (Alertmanager routing keys) are byte-identical pre/post so silences/routes are unchanged.                                                  |
 | MIG-12 | 1       | targeted `rate()`/`increase()`/`histogram_quantile()` replays; direct CH table-routing probe | counter/gauge/classic-histogram/native-exp-histogram/summary seeds incl. a delta-temporality case                                                       | Each type routes to the correct `otel_metrics_*` table with the temporality PromQL assumes; cumulative-vs-delta confirmed; classic `le`-bucket layout preserved OR exp-histogram mapping documented with a stated quantile epsilon; exp-histogram path confirmed healthy before quantiles are trusted. |
-| MIG-13 | 2       | `cerberus migrate rulegraph` (which names must land) → ruler write-back → cerberus read-back | rulegraph output from MIG-04 + Tier-2 ruler                                                                                                             | Every recorded series is reproducible in the CH landing zone (ruler→collector→CH) or explicitly marked inline-rewrite/drop with sign-off; dashboards on low-cardinality recorded series don't regress to scanning raw high-cardinality data; no derived name silently disappears.                      |
+| MIG-13 | 1, 2    | `cerberus migrate rulegraph` (which names must land) → ruler write-back → cerberus read-back | rulegraph output from MIG-04; a landing-zone row for the Tier-1 read-back half, a Tier-2 ruler for the write-back half                                  | Every recorded series is reproducible in the CH landing zone (ruler→collector→CH) or explicitly marked inline-rewrite/drop with sign-off; dashboards on low-cardinality recorded series don't regress to scanning raw high-cardinality data; no derived name silently disappears.                      |
 | MIG-14 | 0, 1    | compute longest lookback from corpus offline; compare to live CH `TTL` per table             | corpus + live CH TTL config                                                                                                                             | Longest lookback across all dashboards/alerts computed and compared to configured CH TTL per table; any table whose TTL < a query's lookback flagged a blocker; retention shown as an explicitly-set value, never assumed from `prometheus.yml`; rollup-MV requirements for long ranges surfaced.      |
 | MIG-15 | 1       | per-tenant `X-Scope-OrgID` queries + `/series` + `/label/*/values`                           | mimir/cortex archetype with ≥2 tenants mapped to CH database/row-policy; a per-tenant read budget                                                       | A cross-tenant query returns **exactly zero** foreign-tenant series; an over-budget tenant read is **refused with a specific error**; metadata endpoints return correct per-tenant label sets; any noisy-neighbor gap without CH-side quotas is a documented blocker.                                  |
 
 ### VERIFY scenarios
 
-| ID     | Tier(s)          | CLI                                                                                                                                                                      | Fixtures                                                                                                                                    | PASS assertion                                                                                                                                                                                                                                                                                                                                                            |
-| ------ | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| MIG-16 | 1                | `cerberus migrate verify --corpus corpus.json --ref http://prometheus:9090 --cerberus http://cerberus:9090 --start -1h --end now --step 60s --json --report verify.json` | full corpus + dual-write overlap window; VM/SaaS variants add a reference-Prometheus leg fed identical data                                 | Same query/`[start,end,step]`, step-aligned, over both backends; first-diff report gives series/timestamp/ref-value/cerberus-value; **diverge count must reach zero — no expected-diff allow-list**; each divergence attributed to cerberus-bug / ingest-artifact / data-window-gap / dialect-semantics; metadata endpoints diffed too.                                   |
-| MIG-17 | 1                | `cerberus migrate verify` scoped to the hotspot sub-corpus                                                                                                               | high-churn counters with induced pod-restart counter-resets; target-down transitions; classic + native histograms                           | `rate`/`increase`/counter-reset verified across resets and pod-restart edges; staleness/absence (`up==0`, `absent()`, `absent_over_time()`, resolve edge) verified against the documented stale-marker-vs-gap expected answer (zero diverge, not tolerated); `histogram_quantile` verified within the stated estimator epsilon; per-query max/median divergence reported. |
-| MIG-18 | 2                | run the rule set on the incumbent **and** the shadow ruler over the same overlap; diff Alertmanager notification streams                                                 | Tier-2 dual rulers + dead-end Alertmanagers; rules with `for:` / `keep_firing_for` + a multi-window multi-burn-rate SLO rule near threshold | Fire/resolve timestamps (eval-interval-quantized), active labels, rendered annotations diffed; false-positive / false-negative / timing-skew counts per rule; hold-down + resolve-edge compared, not just final state; MWMBR SLO deltas hold zero across the full bake window.                                                                                            |
-| MIG-19 | 2                | diff CH-landed recorded series value-for-value vs the incumbent's own recorded series                                                                                    | Tier-2 ruler write-back + incumbent recorded series over overlap                                                                            | Each recorded series compared sample-by-sample under the exact-parity epsilon; divergences attributed (rule translation / input parity / write-back timing-lag); any diverging recorded output is a blocker until reconciled; comparison window = what dashboards/alerts actually query.                                                                                  |
-| MIG-20 | 1                | dedicated tolerant comparator (**not** `cerberus migrate verify`) comparing cerberus raw/MV-rollup vs the incumbent's 5m/1h downsampled counter-aware aggregates         | Thanos archetype with downsampled blocks + a delta band declared up front                                                                   | Long-range panels served cheaply verified against the incumbent's downsampled aggregates within the **declared, counter-aware** band; the band is stated before the run from the aggregation math; any excursion beyond it fails.                                                                                                                                         |
-| MIG-21 | 1 (three-signal) | Grafana-driven correlation hops (Playwright, reusing the Layer-9 crawl engine) + direct CH `trace_id` index probe                                                        | three-signal seed: metrics + logs + traces with exemplars, span-metrics/service-graph; Loki + Tempo + Grafana added to the stack            | `trace_id` validated as an indexed first-class column in both logs and traces CH tables; each hop (exemplar→trace, trace→logs, logs→trace) resolves in Grafana against cerberus datasources; span-metrics + service-graph reproduced and verified equivalent; trace assembly regroups spans by `trace_id` honoring sampling/late spans.                                   |
+| ID     | Tier(s)          | CLI                                                                                                                                                                                                                                                                                                           | Fixtures                                                                                                                                                                                                                                                       | PASS assertion                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ------ | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| MIG-16 | 1                | `cerberus migrate verify --corpus corpus.json --ref http://prometheus:9090 --cerberus http://cerberus:9090 --ref-loki http://loki:3100 --cerberus-loki http://cerberus:9090 --ref-tempo http://tempo:3200 --cerberus-tempo http://cerberus:9090 --start -1h --end now --step 60s --json --report verify.json` | full corpus + dual-write overlap window; VM/SaaS variants add a reference-Prometheus leg fed identical data                                                                                                                                                    | Same query/`[start,end,step]`, step-aligned, over both backends; first-diff report gives series/timestamp/ref-value/cerberus-value; **diverge count must reach zero — no expected-diff allow-list**; each divergence attributed to cerberus-bug / ingest-artifact / data-window-gap / dialect-semantics; metadata endpoints diffed too.                                                                                                                                                                                                                                                                                                                      |
+| MIG-17 | 1                | `cerberus migrate verify` scoped to the hotspot sub-corpus (PromQL lane; the hotspots are PromQL-shaped and so is the attribution)                                                                                                                                                                            | high-churn counters with induced pod-restart counter-resets; target-down transitions; classic + native histograms                                                                                                                                              | `rate`/`increase`/counter-reset verified across resets and pod-restart edges; staleness/absence (`up==0`, `absent()`, `absent_over_time()`, resolve edge) verified against the documented stale-marker-vs-gap expected answer (zero diverge, not tolerated); `histogram_quantile` verified within the stated estimator epsilon; per-query max/median divergence reported.                                                                                                                                                                                                                                                                                    |
+| MIG-18 | 2                | run the rule set on the shadow ruler; observe its own fire/resolve edges at the dead-end receiver. **Incumbent-vs-shadow diff not yet proven** — see the note below this table                                                                                                                                | Tier-2 shadow ruler + one dead-end receiver; a probe rule with a short `for:` hold-down straddling its threshold. **Still missing**: a second, independent incumbent ruler with its own dead-end Alertmanager, and an MWMBR SLO rule provisioned on both sides | Hold-down honored (pending observed, and firing not reported before the provisioned pending window elapsed); firing edge captured at the one receiver with the rule's provisioned labels and an annotation rendered from the alert's own label set; resolve edge captured for the same identity, ordered after the fire edge. **Not yet asserted**: the eval-interval-quantized diff of incumbent-vs-shadow streams (false-positive / false-negative / timing-skew counts) and the MWMBR bake-window delta — both need the dual-ruler substrate above; the comparator itself is implemented and unit-tested in `test/e2e/migration/steps/tier2_alerting.go`. |
+| MIG-19 | 2                | diff CH-landed recorded series value-for-value vs the incumbent's own recorded series. **Incumbent-vs-shadow recorded-series diff not yet proven** — see the note below this table                                                                                                                            | Tier-2 ruler write-back + incumbent recorded series over overlap. **Still missing**: a second, independent incumbent ruler recording the same rule set against reference Prometheus                                                                            | Each recorded series compared sample-by-sample under the exact-parity epsilon; divergences attributed (rule translation / input parity / write-back timing-lag); any diverging recorded output is a blocker until reconciled; comparison window = what dashboards/alerts actually query. **Asserted today, against the shadow ruler's own output**: every landed sample reproduces a live re-evaluation of its source expression at the instant it was recorded, the landed samples hold the ruler's cadence with no dropped or duplicated tick, and are not all one value. **Not yet asserted**: the same diff against an incumbent's own recorded series.  |
+| MIG-20 | 1                | dedicated tolerant comparator (**not** `cerberus migrate verify`) comparing cerberus raw/MV-rollup vs the incumbent's 5m/1h downsampled counter-aware aggregates                                                                                                                                              | Thanos archetype with downsampled blocks + a delta band declared up front                                                                                                                                                                                      | Long-range panels served cheaply verified against the incumbent's downsampled aggregates within the **declared, counter-aware** band; the band is stated before the run from the aggregation math; any excursion beyond it fails.                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| MIG-21 | 1 (three-signal) | Grafana-driven correlation hops (Playwright, reusing the Layer-9 crawl engine) + direct CH `trace_id` index probe                                                                                                                                                                                             | three-signal seed: metrics + logs + traces with exemplars, span-metrics/service-graph; Loki + Tempo + Grafana added to the stack                                                                                                                               | `trace_id` validated as an indexed first-class column in both logs and traces CH tables; each hop (exemplar→trace, trace→logs, logs→trace) resolves in Grafana against cerberus datasources; span-metrics + service-graph reproduced and verified equivalent; trace assembly regroups spans by `trace_id` honoring sampling/late spans.                                                                                                                                                                                                                                                                                                                      |
+
+#### MIG-18: what is proven today, and what alert-firing PARITY still needs
+
+MIG-18's scenario asserts the **shadow ruler's own alert lifecycle**, live
+against the Tier-2 substrate: a probe rule is armed above its threshold, the
+ruler is observed holding it `Pending` and refusing to report it firing before
+the provisioned hold-down has elapsed, the resulting notification is captured
+at the one dead-end receiver carrying the rule's provisioned labels and an
+annotation rendered from the alert's own label set, and clearing the condition
+produces a matching resolve edge ordered after the fire edge.
+
+What that scenario deliberately does **not** claim is *parity*: the
+incumbent-versus-shadow diff this story is ultimately about. Proving it needs
+two things the substrate does not yet stand up:
+
+1. **A second, genuinely independent incumbent ruler with its own dead-end
+   Alertmanager.** `tiers/tier2-ruler` provisions one ruler (Grafana-managed
+   alerting) and one receiver. With a single notification stream there is
+   nothing to diff — a stream compared against itself is clean by
+   construction, which is a green that means nothing. Until the second leg
+   lands, the false-positive / false-negative / timing-skew counts and the
+   eval-interval quantization that defines "fired in the same evaluation" go
+   unasserted against live data.
+2. **An MWMBR SLO rule provisioned on both rulers.** The rule fixture today is
+   the kube-prometheus-stack recording rule, its `NodeCPUSaturation` threshold
+   alert, and MIG-18's own probe. None of them is a multi-window
+   multi-burn-rate rule, so there is no burn-rate delta to hold at zero across
+   a bake window.
+
+The comparator both of those will use is already written and unit-tested —
+`QuantizeToEvalInterval`, `DiffAlertStreams` and `BakeWindowHoldsZero` in
+`test/e2e/migration/steps/tier2_alerting.go`, pinned by
+`steps/tier2_alerting_test.go`. Landing the missing coverage is therefore a
+substrate change (a second ruler + Alertmanager, plus the MWMBR fixture), not
+an algorithm change.
+
+#### MIG-19: what is proven today, and what recorded-series PARITY still needs
+
+MIG-19's scenario asserts the **shadow ruler's own recorded output**, against
+the live Tier-2 substrate. For every raw row the write-back leg landed in the
+ClickHouse landing zone, it re-evaluates the recording rule's own source
+expression through cerberus at the exact instant that row was recorded, and
+requires the two to agree under `cerberus migrate verify`'s exact-parity
+epsilon. That covers every leg between the ruler's output and the landing
+zone: rule translation, write-back transport fidelity through
+`relay-prom` → `otel-collector-writeback`, and evaluation-timestamp alignment.
+
+The scenario deliberately does **not** claim *parity* in the sense this row's
+PASS cell ultimately means. cerberus is on **both sides** of the comparison —
+the recorded value came from cerberus answering the rule's query, and the
+re-evaluation is cerberus answering it again — so a cerberus evaluation bug
+would move both sides identically and cancel out. What is missing is the same
+shape MIG-18's note names: a second, genuinely independent **incumbent** ruler
+recording the same rule set against reference Prometheus, so the two recorded
+series can be diffed against each other rather than one being diffed against
+its own source. The comparator for that diff is not missing — it is the same
+exact-parity epsilon already in use here — so landing the coverage is a
+substrate change, not an algorithm change.
+
+Two further assertions exist specifically so the verdict cannot hold by
+construction, because the value comparison alone has two silent degenerate
+modes:
+
+1. **A dropped evaluation is invisible to a value-only check**, because a
+   sample that never landed is never compared. So the scenario also asserts a
+   count oracle: across the window the landed samples span, their number is
+   exactly what a ruler evaluating at the provisioned interval produces there,
+   with strictly increasing timestamps — a dropped tick or a duplicated write
+   fails it.
+2. **A flat series makes every comparison zero against zero.** The earlier
+   fixture accrued exactly one idle-second per wall-clock second, so
+   `1 - rate(...)` was 0.0 everywhere and "landed equals re-evaluated" held
+   whether or not the write-back path preserved anything. The source series is
+   now seeded with a **ramped** counter rate, and the scenario asserts the
+   landed samples are not all one value.
+
+The Tier-2 scenarios that seed this rule's source series each write it under
+their own `seed_scope` label. They share one long-lived ClickHouse and one
+metric name, so without distinct identities MIG-09's seed and MIG-13/MIG-19's
+seed interleave into a single non-monotonic series, every interleaving reads as
+a counter reset, and the recording rule's output stops meaning anything —
+observed on the first live Tier-2 run as a landed sample of `0.05` against a
+re-evaluation of `-27.8`, a negative CPU utilisation. Overlapping windows are
+fine; colliding identities are not.
 
 ### CUTOVER scenarios
 
-| ID     | Tier(s) | CLI                                                                                                      | Fixtures                                                                               | PASS assertion                                                                                                                                                                                                                                                                                                      |
-| ------ | ------- | -------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| MIG-22 | 1       | script Grafana datasource/ruler URL flip + one-line rollback; re-run a probe query after each move       | Grafana provisioned with both incumbent + cerberus datasources                         | Cerberus stood up as an **additional** (shadow) datasource before any flip; read traffic moved and reverted per datasource/dashboard/alert-group by URL change alone; every step has a documented one-line rollback; no big-bang swap path exists in the runbook the scenario executes.                             |
-| MIG-23 | 1       | query spanning before/after the CH ingest-start boundary; assert routing                                 | Thanos/SaaS seed where CH ingest-start < the queried range                             | Queries starting earlier than CH ingest-start transparently route to the incumbent read path; the boundary is configurable + observable; the old backend is kept read-only as a historical tier; the split-router is only removable once CH retention has aged past the ingest-start boundary (asserted as a gate). |
-| MIG-24 | 2       | stage the cutover order; block each paging repoint on MIG-18 parity evidence via `cerberus migrate gate` | Tier-2 ruler + staged rule inventory (informational → dashboards → recording → paging) | Cutover order documented + enforced; **no** alerting rule repointed until the external evaluator has proven fire/resolve parity live; each stage has an explicit go/no-go gate tied to parity evidence; recording-rule write-back confirmed live before dashboards on recorded series flip.                         |
+| ID     | Tier(s) | CLI                                                                                                                                           | Fixtures                                                                                                                                                             | PASS assertion                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ------ | ------- | --------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| MIG-22 | 1       | script Grafana datasource/ruler URL flip + one-line rollback; re-run a probe query after each move                                            | Grafana provisioned with both incumbent + cerberus datasources                                                                                                       | Cerberus stood up as an **additional** (shadow) datasource before any flip; read traffic moved and reverted per datasource/dashboard/alert-group by URL change alone; every step has a documented one-line rollback; no big-bang swap path exists in the runbook the scenario executes.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| MIG-23 | 1       | no CLI — direct instant probes either side of the boundary against both backends, plus a one-pass ClickHouse row census over the probe metric | three-signal seed; reference Prometheus additionally holds `seed.PreIngestWindow` of history strictly BELOW ClickHouse's ingest-start, written to the incumbent only | The split-router itself is operator-owned infrastructure — an ingress rule, a proxy route, or a per-datasource pattern in Grafana — and lives OUTSIDE this repository: cerberus ships no boundary configuration and no backend-routing layer, and this scenario asserts against none. What it asserts is the substrate such a router is built on. ClickHouse's ingest-start is MEASURED off the live table (`min(TimeUnix)`) and must equal the boundary the seeder declared, so the split point is observable rather than a deployment note; ClickHouse holds zero rows below it and exactly the seeder's declared row count at or above it; cerberus answers a post-boundary instant with the declared series cardinality and a pre-boundary instant with nothing at all, while the incumbent answers that SAME instant with the declared pre-ingest cardinality — which is what makes "the old backend has to stay" falsifiable; and the live CH TTL still reaches back past the pre-boundary instant without having aged to ingest-start, which both attributes cerberus's empty answer to ingest-start rather than to expiry and keeps the split non-removable (asserted as a gate that fails closed when no live TTL can be read at all). |
+| MIG-24 | 2       | stage the cutover order; block each paging repoint on MIG-18 parity evidence via `cerberus migrate gate`                                      | Tier-2 ruler + staged rule inventory (informational → dashboards → recording → paging)                                                                               | Cutover order documented + enforced; **no** alerting rule repointed until the external evaluator has proven fire/resolve parity live; each stage has an explicit go/no-go gate tied to parity evidence; recording-rule write-back confirmed live before dashboards on recorded series flip.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 ### DECOMMISSION scenarios
 
@@ -312,10 +744,10 @@ divergence/unsupported/orphan/missing-artifact.
 Directory layout:
 
 ```text
-test/e2e/migration          # created by the Phase-1/2 build PRs
-  archetypes/
+test/e2e/migration/
+  archetypes/                # one directory per archetype, named for it
     kube-prometheus-stack/   { rules/  dashboards/  seed/  expected/ }
-    thanos/                  { … }
+    prometheus-thanos/       { … }
     mimir-cortex/            { … }
     victoriametrics/         { … }
     already-otel/            { … }
@@ -326,33 +758,127 @@ test/e2e/migration          # created by the Phase-1/2 build PRs
     tier0-offline/           # runner over fixtures; no Docker
     tier1-dual/              # docker-compose.dual.yml + prometheus.yml + otel-collector-config.yaml + seeders
     tier2-ruler/             # docker-compose.ruler.yml (extends dual): shadow ruler + dead-end alertmanager
-  scenarios/                 # MIG-01..MIG-26, one declarative file each
+  features/                  # MIG-01..MIG-26, one Gherkin .feature file each
+  steps/                     # godog step definitions — the assertion library
   lib/                       # assertion + artifact-collection helpers (JSON diff, first-blocker extract)
-  scenario-manifest.mjs      # single source of truth: id -> { tiers: [...], archetypes, commands, assertions }
+  tolerances/                # declared epsilons + their derivations (see 6.2)
+  coverage-baseline.json     # the raise-only story <-> scenario floor
+  cmd/
+    scenarios/               # enumerator: features -> {id, tiers, archetypes} JSON
 ```
 
-The manifest keys each story to a **tier list**, so a split-tier scenario
-(MIG-10, MIG-14, MIG-26) declares `tiers: [0, 1]` and maps to two jobs. Its
-schema is `id -> { tiers: [...], archetypes: [...], commands: [...],
-assertions: [...] }`.
+The `seed/` generators and the `tolerances/` registry belong to the tiers
+that need them: a seed profile drives a live backend, and the first
+epsilon is derived from a measured margin on one, so both arrive with
+Tier 1 ([section 8](#8-phased-build-order)). The offline tier reads
+committed fixtures and asserts exact equality, so it needs neither.
+
+Scenarios are **Gherkin feature files driven by `godog`** (the Cucumber
+implementation for Go, MIT; it is never reachable from `cmd/cerberus`, so the
+`agpl-clean` gate is unaffected). Go is the host language
+because the assertions read the emitted artifacts as *typed structs* —
+`internal/migrate`'s corpus / classify / rulegraph shapes and
+`internal/migrateverify.Report` — rather than re-declaring those schemas in a
+second language where they would drift.
+
+Every command a scenario drives is a real child process whose environment is
+replaced wholesale (`lib.OfflineEnv` / `lib.LiveEnv`), so a result cannot depend
+on a `CERBERUS_*` variable the developer happens to have exported. Where a
+setting exists for a value — the `verify` corpus, backends and window, the
+`inventory` source — the harness writes it into a `cerberus.yaml` in the
+scenario's workspace and runs the command from there, because that is the shape
+[`migration.md`](migration.md) puts in front of an operator. Only per-run output
+choices (`--json`, `--out`, `--top`) stay on the command line, alongside the
+one-off `--source` MIG-02's fault case aims at a probe server minted on an
+ephemeral port. `lib.RequireSettingsFromFile` reads the flag-to-setting mapping
+back off the binary's own `--help` and rejects a command line carrying a value
+the file should have supplied, so the covered path cannot quietly revert to the
+one almost nobody takes.
+
+The gateway those scenarios query is configured the same way. Tier-1's
+`cerberus` service mounts
+[`tiers/tier1-dual/cerberus.yaml`](../test/e2e/migration/tiers/tier1-dual/cerberus.yaml)
+read-only at `/etc/cerberus/cerberus.yaml` — one of the two paths cerberus
+discovers a config file on — and its compose `environment:` carries exactly one
+entry, `CERBERUS_CH_PASSWORD`. The credential stays out of a checked-in file,
+and keeping it there also proves the two sources compose rather than one
+shadowing the other: the gateway only reaches ClickHouse if it read the address
+from the file and the password from the environment. This is also the only
+place in the tree where a real cerberus process boots from a file, so the
+unquoted `false` and bare integer that file carries exercise typed YAML
+decoding end to end rather than only in unit tests.
+[`migration_tier1_test.go`](../test/regression/migration_tier1_test.go) pins the
+mount, runs the file through the gateway's own loader and asserts every value
+lands where the stack expects; without that, dropping the mount would leave
+cerberus on built-in defaults while every pin that reads the file still passed.
+
+The feature files ARE the manifest: there is no separate scenario registry to
+keep in step with them. Metadata rides on tags — `@MIG-16` binds the story,
+`@tier0`/`@tier1`/`@tier2` the tier(s), `@archetype:<name>` the archetypes. A
+split-tier story (MIG-10, MIG-13, MIG-14, MIG-26) carries two `Scenario`s, one per tier
+tag, instead of a tier list. `test/e2e/migration/cmd/scenarios/` walks the
+features with godog's own parser and emits one record per `Scenario` node —
+`{feature, line, keyword, name, stories, tiers, archetypes, unknown_tags,
+steps}` — so exactly one Gherkin parser exists in the tree. It carries no
+policy: a tag matching none of the three vocabularies is preserved verbatim in
+`unknown_tags` rather than judged, and each step's Gherkin keyword type
+(`Context` / `Action` / `Outcome` / `Conjunction`) is reported rather than
+interpreted. Every verdict belongs to the ratchet that reads the JSON.
 
 Non-trivial step logic lives in `.github/scripts/migration-e2e.mjs` (per the
 CLAUDE.md "step logic in `.mjs`, not inline YAML" rule), mirroring
-`compose-smoke-matrix.mjs`:
+`compose-smoke-matrix.mjs`. It consumes the enumerator's JSON rather than
+parsing Gherkin itself:
 
-- `MODE=verify` asserts every one of the 26 stories in
-  [section 4](#4-the-26-migration-user-stories) has a scenario in the manifest
-  and that no manifest entry references an unlisted story; it emits `::error::`
-  - exit 1 on any gap, extra, or stale entry. The 26-story list is the durable
-  anchor it diffs against, so the ratchet detects a *wrong* or *missing* story,
-  not merely a wrong count.
-- `MODE=emit` writes the `strategy.matrix` JSON keyed by archetype (Tier-1/2)
-  or a single Tier-0 entry, expanding split-tier stories into one matrix entry
-  per declared tier.
-- `MODE=run` drives one scenario and reports.
+- `MODE=verify` is the ratchet. It derives its anchors live from this
+  document — the story table in [section 4](#4-the-26-migration-user-stories),
+  the **Tier(s)** column in [section 6](#6-story--scenario-map), and the
+  archetype table in [section 7](#7-archetype-seed-profiles), cross-checked
+  against the directories that actually ship fixtures — and reports every
+  violation as `::error::` before exiting 1. It rejects a scenario carrying
+  anything other than exactly one story tag and one tier tag, a story id or
+  archetype the document does not list, a tier tag contradicting the story's
+  declared tiers, two scenarios covering the same story and tier, a story
+  spread across more than one feature file or living in a file not named for
+  it, a feature file contributing no scenario, an unrecognised tag, a
+  `Scenario` with no `Then`, and a number or an operator in step text. So the
+  ratchet detects a *wrong* story, not merely a wrong count. The aggregate
+  floor lives in `coverage-baseline.json` and is raise-only: coverage
+  dropping below it fails, and coverage growing past it fails until the
+  baseline is raised in the same reviewed diff, so the ratchet tightens
+  instead of ossifying at the number first written down.
+- `MODE=emit` writes the `strategy.matrix` JSON for the tier job(s), one entry
+  per tier that has scenarios, each carrying the stories it drives and its own
+  `timeoutMinutes` ceiling so the bound cannot drift from the shard it bounds.
+  It re-runs every `verify` assertion first, so removing the verify step can
+  never let a silently-incomplete matrix ship, and it refuses to emit an entry
+  for a tier the workflow has no job for — a tagged scenario is never one that
+  silently never runs.
+- `MODE=run` drives the suite — `godog` filtered to the tier's tag, narrowed
+  to one story's tag when asked — and reports. `go test`'s exit status is the
+  verdict; the script parses no logs and re-derives no result. It also owns the
+  path the suite writes its cucumber-JSON run report to, so a tier that runs
+  always leaves an execution record behind rather than depending on a workflow
+  author remembering a step.
+- `MODE=attest` closes the gap between *enumerated* and *executed*. `verify`
+  walks feature files, so a scenario that never ran counts exactly the same as
+  one that passed — the shape that let a branch report "30/30 across 26/26
+  stories; 0 violations" while its five Tier-2 scenarios had never executed
+  once, their job skipped by a `needs:` cascade. `attest` reads every tier's
+  run report back and holds each counted scenario to *appeared in a report,
+  with every step passed*. It attests only the tiers this run **selected**
+  (`emit`'s `tiers` output, the same value the roll-up reads), so a dispatch
+  narrowed to one tier is not failed by the tiers it deliberately skipped, and
+  `verify`'s own notice reports enumerated and attested coverage as two
+  different numbers so the caveat lives in the gate's output rather than in
+  prose beside it.
 
-A `migration-e2e.test.mjs` unit guard runs the coverage assertion at PR-cheap
-cost so a manifest drift is caught before the heavy lane runs.
+The `verify` mode and a `migration-e2e.test.mjs` unit guard both run on the
+required `lint` job. `verify` is pure file walking, so a story/scenario drift
+is a blocking pull-request failure rather than a scheduled-lane surprise; the
+guard pins the document parsers against the live document and proves each
+detector still fires, because a ratchet whose detectors have rotted into
+no-ops reports zero violations forever and looks exactly like a healthy one.
 
 Scheduled workflow skeleton (`migration-e2e.yml`):
 
@@ -366,9 +892,8 @@ on:
     - cron: '37 4 * * *'      # nightly, offset from e2e and the compat lanes
   workflow_dispatch:
     inputs:
-      tier:        { type: choice, options: [all, tier0, tier1, tier2], default: all }
-      archetype:   { type: string, required: false }
-      update_goldens: { type: boolean, default: false }
+      tier:  { type: choice, options: [all, tier0], default: all }   # each tier's option lands with its job
+      story: { type: string, required: false }                        # a single MIG id, e.g. MIG-04
 
 permissions:
   contents: read
@@ -376,25 +901,31 @@ permissions:
 # NOTE: no `pull_request:` trigger — so it is never a branch-protection check.
 
 jobs:
-  migration-setup:                     # coverage ratchet + emit matrix
+  migration-setup:                     # enumerate + coverage ratchet + emit matrix
     runs-on: ubuntu-latest
     outputs: { matrix: ${{ steps.emit.outputs.matrix }} }
     steps:
       - uses: actions/checkout@v7
-      - run: node .github/scripts/migration-e2e.mjs   # MODE=verify (story <-> scenario cover)
-        env: { MODE: verify }
+      - uses: actions/setup-go@v7
+      - run: go run ./test/e2e/migration/cmd/scenarios --out build/migration-scenarios.json
+      - run: node .github/scripts/migration-e2e.mjs   # story <-> scenario cover
+        env: { MODE: verify, SCENARIOS_JSON: build/migration-scenarios.json }
       - id: emit
         run: node .github/scripts/migration-e2e.mjs
-        env: { MODE: emit, TIER: ${{ inputs.tier || 'all' }} }
+        env: { MODE: emit, SCENARIOS_JSON: build/migration-scenarios.json, TIER: ${{ inputs.tier || 'all' }} }
 
   migration-tier0:                     # offline — fast, no Docker
     needs: migration-setup
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.timeoutMinutes }}    # the ceiling rides on the entry
+    strategy: { fail-fast: false, matrix: ${{ fromJSON(needs.migration-setup.outputs.matrix) }} }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
-      - run: node .github/scripts/migration-e2e.mjs   # MODE=run TIER=tier0
-        env: { MODE: run, TIER: tier0 }
+      - run: go build -o build/cerberus ./cmd/cerberus
+      - run: node .github/scripts/migration-e2e.mjs
+        env: { MODE: run, TIER: ${{ matrix.tier }}, STORY: ${{ inputs.story }},
+               CERBERUS_BIN: ${{ github.workspace }}/build/cerberus }
 
   migration-tier1:                     # dual-backend — matrix by archetype
     needs: migration-setup
@@ -424,19 +955,36 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
-      # skipped tier2 (on push) must NOT fail the roll-up — treat skipped as OK,
-      # fail only on a real failure, the idiom compose-smoke's aggregator uses.
-      - run: |
-          if ${{ contains(needs.*.result, 'failure') }}; then exit 1; fi
+      # Per-need `!= success`, never `contains(needs.*.result, 'failure')`:
+      # a matrix rolls up to `cancelled` rather than `failure` when a child
+      # is cancelled, so the `contains` form lets a cancelled tier pass the
+      # fold silently. A tier the event deliberately did not schedule reports
+      # `skipped` and is short-circuited by name, the shape e2e.yml's
+      # compose-smoke aggregator documents.
+      - env: { SETUP: ${{ needs.migration-setup.result }}, TIER0: ${{ needs.migration-tier0.result }},
+               TIER1: ${{ needs.migration-tier1.result }}, TIER2: ${{ needs.migration-tier2.result }} }
+        run: |
+          if [ "$TIER2" = "skipped" ]; then TIER2=success; fi
+          for r in "$SETUP" "$TIER0" "$TIER1" "$TIER2"; do
+            [ "$r" = "success" ] || { echo "::error::a migration lane job did not succeed"; exit 1; }
+          done
 ```
 
-Push-to-main runs Tier-0 + Tier-1 (fast, informational); the heavy Tier-2 ruler
-tier runs on nightly `schedule` + `workflow_dispatch` only. Because Tier-2 is
-skipped on push, the aggregator keys on `!contains(needs.*.result, 'failure')`
-(the same idiom `compose-smoke` uses) rather than requiring every tier to be
-`success` — a *skipped* Tier-2 must not fail the merge roll-up. `fail-fast:
-false` and `cancel-in-progress: false` mirror the existing e2e lanes (a
-half-killed compose teardown leaks volumes).
+Push-to-main runs the tiers that need no cluster; the heavy Tier-2 ruler tier
+runs on nightly `schedule` + `workflow_dispatch` only. A tier the event
+deliberately did not schedule reports `skipped` and is passed through **by
+name** in the fold, so every tier that *did* run is still held to `success` —
+a cancelled matrix must not slip through as a non-failure. `fail-fast: false`
+and `cancel-in-progress: false` mirror the existing e2e lanes (a half-killed
+compose teardown leaks volumes).
+
+Each tier's `workflow_dispatch` option, its job stanza and its first scenario
+land together: a tier tagged in a feature but absent from the workflow is a
+scenario that silently never runs, so `MODE=emit` refuses to produce a matrix
+entry for a tier that has no job. Goldens are likewise never regenerated by
+the lane — `just migration-golden` rewrites them locally and refuses to run
+under CI, because a golden is a reviewed artifact rather than a workflow side
+effect.
 
 Every scenario writes its `migrate` JSON outputs into a per-scenario evidence
 dir, uploaded via `actions/upload-artifact` under a per-archetype name (a static
@@ -448,7 +996,82 @@ for `verify` that is the first-diff point plus the copy-pasteable
 `cerberus migrate verify …` repro the CLI already emits; for `gate` it is the blocking
 stage; for offline scenarios it is the diffed golden line.
 
-### 6.2. Honesty guardrails
+### 6.2. Scenario language — what a step may assert
+
+The 26 anchors are already written in operator voice ("As an operator I …"), and
+this document doubles as the migration runbook. A feature file is therefore both
+the executable scenario and the runbook step-list an operator reads, which is
+what earns Gherkin its place here.
+
+A feature carries the story verbatim as its narrative, so the story text and the
+scenario cannot drift apart:
+
+```gherkin
+@MIG-16 @tier1 @archetype:kube-prometheus-stack @archetype:victoriametrics
+Feature: MIG-16 — differential query parity over the full corpus
+  As an operator I run the differential query-parity harness over my full
+  corpus until the diverge count reaches zero.
+
+  Scenario: every corpus query agrees between the reference and cerberus
+    Given the archetype is seeded into both backends over a 1h dual-write overlap
+    And a harvested corpus of at least 50 queries
+    When I run `cerberus migrate verify` over [now-1h, now] at step 60s
+    Then the report replayed more than 0 queries
+    And both backends returned at least one series
+    And the diverge count is exactly 0
+    And the metadata endpoint diff is empty
+```
+
+#### The assertion taxonomy
+
+A `Then` is a **predicate over typed artifact fields** — equality is only its
+degenerate case. Several PASS assertions in
+[section 6](#6-story--scenario-map) are inherently relational (MIG-14 and MIG-26
+compare a TTL against a lookback, MIG-02 ranks by realized cardinality, MIG-18
+quantizes timestamps). There are exactly three predicate kinds, and each is
+guarded differently because each carries a different risk of becoming a
+tolerance in disguise:
+
+1. **Exact** — `== 0`, `== expected`. The assertion form of comparison mode 1 in
+   [section 5](#5-comparison-modes--the-honesty-contract). A scenario tagged
+   `@exact-parity` may not reference a tolerance at all; the lint rejects one.
+2. **Relational over two measured quantities** — `ttl >= max_lookback`,
+   `ch_retention >= compliance_window`. Both operands come from artifacts, so
+   there is no constant to tune and nothing to corrupt. This kind needs no extra
+   machinery.
+3. **Bounded by a declared constant** — `|a − b| <= ε`. The assertion form of
+   comparison modes 2 and 3, and the only kind that can decay into a per-case
+   allow-list. It is confined by `tolerances/` (below).
+
+#### Where the arithmetic lives
+
+The *relation* is named in prose; the *arithmetic* is Go. Feature files carry no
+operators — `Then every table's TTL covers its longest corpus lookback` is a
+step function computing the comparison over typed artifacts. This keeps the
+runbook readable for its operator audience and puts the math somewhere
+unit-testable. The one place numbers are legitimately feature data is a
+`Scenario Outline` `Examples` table, where the parameter is the thing varying.
+
+A step may not assert "the command exited 0" or "a file was produced" as its
+only claim — that is the existence check
+[section 6.3](#63-honesty-guardrails) forbids, and it is the failure mode
+Gherkin invites most.
+
+#### The tolerances registry
+
+Every ε of kind 3 lives in `tolerances/`, never as an inline number in a feature
+file, and carries a **derivation** — MIG-20's band is "stated before the run
+from the aggregation math", and the registry is where that statement becomes
+structural. An empty derivation fails the lint.
+
+The registry is **shrink-only**: an ε may be lowered freely, but raising one
+fails CI without an explicit reviewed override. That is section 6.3's "no
+per-case tolerance inflation" made mechanical rather than aspirational. Each run
+reports the observed headroom (`ε_observed / ε_declared`) alongside MIG-17's
+per-query max/median divergence, so the ratchet has the evidence to tighten
+instead of ossifying at whatever number was first written down.
+
+### 6.3. Honesty guardrails
 
 - **Real assertions from acceptance criteria — never existence checks.** A
   scenario asserts the story's PASS bullet (a landed CH *type*, a diverge count
@@ -470,20 +1093,139 @@ stage; for offline scenarios it is the diffed golden line.
 - **No `t.Skip` / silent no-run.** A capability genuinely unavailable on the CI
   substrate is recorded **not-applicable with `::notice::`** and covered by an
   alternate scenario — the same posture as the Layer-13 `ch-network-partition`
-  gate — never a vacuous pass. The story ↔ scenario coverage manifest is a
-  **raise-only ratchet**.
+  gate — never a vacuous pass. The story ↔ scenario coverage ratchet is
+  **raise-only**.
+- **No pending step.** A Cucumber runner's default is to report an
+  unimplemented step as *pending* and carry on, which is `t.Skip` wearing a hat.
+  Three mechanisms close it, each failing something concrete. `godog` runs
+  under `--strict`, so an undefined, pending **or** ambiguous step fails the
+  run. The `forbid-skip` discipline extends to `.feature` files — `@wip` /
+  `@skip` / `@ignore` / `@manual` / `@todo` / `@pending` tags are banned, as
+  are godog's Go-side skip routes (`godog.ErrSkip`, `godog.ErrPending`, a
+  `Skip` call on the `TestingT` a step is handed), which live in non-test `.go`
+  files the `t.Skip` scan structurally cannot see. And the coverage ratchet
+  fails a `Scenario` with no `Then`, because a scenario that asserts nothing is
+  the same vacuous pass by another route. The tag ban and the ratchet both run
+  on required pull-request checks, so a suppressed scenario cannot merge and
+  wait for the next scheduled run to notice.
+- **No inline tolerance.** A numeric epsilon may not appear in feature text; it
+  lives in `tolerances/` with a derivation, under the shrink-only ratchet
+  ([section 6.2](#62-scenario-language--what-a-step-may-assert)). The ban is
+  structural rather than aspirational: the coverage ratchet rejects any digit
+  and any comparison or arithmetic operator in step text, so the first epsilon
+  cannot land inline. A `Scenario Outline` `Examples` row is data rather than a
+  step, so the one legitimate place for a number needs no exemption.
 - **Read-only where the CLI is read-only.** Scenarios never auto-provision
   schema (MIG-10 keeps DDL application a deliberate human step) and never mutate
   a real Grafana; the synthetic Grafana in the stack is the only thing driven.
+
+### 6.4. The PASS-assertion pin, and what it is compensating for
+
+The ratchet derives its anchors *live* from this document, which means the
+anchor is editable in the same commit as the code it anchors. It checks a
+scenario's tier tag against the **Tier(s)** column but never looked at the PASS
+assertion's *text*, so narrowing a PASS cell was always a valid route to "full
+coverage": weaken what the document demands, implement the weaker thing, stay
+green. That happened twice in one session — MIG-23's "the old backend is kept
+read-only as a historical tier" clause was deleted, and MIG-18's PASS assertion
+was narrowed from an incumbent-vs-shadow notification-stream diff to a
+single-ruler lifecycle in the same commit that implemented the narrower thing.
+
+`test/e2e/migration/pass-assertions.pin.json` records the SHA-256 of every
+section-6 PASS cell (and its **Tier(s)** cell), and `MODE=verify` fails on any
+mismatch. This deliberately does **not** forbid narrowing: a spec legitimately
+evolves, and a gate that froze section 6 would be a gate people route around.
+What it forbids is narrowing *silently*. Changing a cell fails until the pin is
+updated in the **same diff** — one reviewed line saying "this story now demands
+less", sitting next to the commit that implements less. There is no
+regeneration command, on purpose: the failure prints the new hash to paste,
+because a one-command re-pin is a re-pin nobody reads. The pin is hashed over
+whitespace-normalised text, so a markdownlint reflow or a column realignment is
+not a failure while a wording change is.
+
+Two known gaps between a PASS cell and what the lane executes today, recorded
+here so they are legible rather than buried:
+
+- **MIG-18.** The PASS cell demands an *incumbent-vs-shadow* diff: two
+  independently-ticking rulers over the same overlap, their Alertmanager
+  notification streams compared. The Tier-2 stack under
+  `test/e2e/migration/tiers/tier2-ruler` stands up only the **shadow** leg, so
+  the scenarios as written exercise a single-ruler lifecycle plus a
+  unit-tested comparator, not the two-ruler parity diff. The second ruler and
+  Alertmanager leg is the missing substrate. Until it lands, MIG-18's scenarios
+  under-serve their PASS cell — and the pin is what makes narrowing the cell to
+  match the implementation a visible line rather than a quiet fix.
+- **MIG-23.** The PASS cell says queries reaching back before ClickHouse's
+  ingest-start "transparently route to the incumbent read path". That
+  split-router is **operator-owned infrastructure outside this repository** —
+  cerberus is one of the two backends it fans out to, not the router. What the
+  Tier-1 scenario can and does assert is everything on cerberus's side of that
+  boundary: the ingest-start instant is real and measured from ClickHouse's own
+  rows, cerberus returns nothing before it, the incumbent still answers there,
+  and the retention gate refuses teardown until ClickHouse has aged past the
+  boundary. The routing hop itself is out of scope by construction, not by
+  omission.
+
+### 6.4. Declared scope limits
+
+A PASS cell in [section 6](#6-story--scenario-map) is the contract; where a
+scenario cannot reach a clause of it on the substrate it runs on, the gap is
+written down HERE rather than left for a reader to infer from the step list. A
+clause absent from both the scenario and this section is a bug, not a decision.
+
+**MIG-10, tier 1 — projection bodies are not diffed.** The render emits, per
+metrics catalog table, two idempotent `ALTER TABLE … ADD PROJECTION IF NOT
+EXISTS` statements. The tier-1 stack makes the collector's `clickhouseexporter`
+the sole schema authority, and those projections are a cerberus-side read
+accelerator the exporter never creates — so they are genuinely absent from the
+live database, and demanding their presence would assert that a human had
+already applied the render, the exact step MIG-10 exists to keep deliberate.
+What IS diffed is each ALTER's target: it must be qualified with the live
+tenant database and name a table that really exists there, so an operator
+piping the render into a client cannot hit a missing target. The parse is held
+to the ALTERs' exact set (`TestParseRenderedSchemaReadsEveryAddProjection`), so
+"not diffed" cannot quietly become "not read".
+
+**MIG-10, tier 1 — what "the schema cerberus reads" means.** The read-side leg
+covers every `*Table` / `*Column` field of `schema.Metrics`, `schema.Logs` and
+`schema.Traces`, mapped onto the live table that carries it.
+`TestReadSurfaceCoversEveryReadSideSchemaField` holds that mapping TOTAL
+against the three config structs, so the claim stays the whole read surface
+rather than a hand-picked subset of it. The two fields that resolve to the
+empty string on the OTel-CH schema — `Metrics.ZeroThresholdColumn` and
+`Traces.ScopeAttributesColumn`, both of which the emitters branch on as "this
+deployment has no such column" — address nothing and so are checked by nobody;
+every field that DOES resolve to a name is checked, and a field that resolves
+to nothing while being listed is a failure, never a skip.
+
+**MIG-15 — tenancy is a ClickHouse database boundary, not a header.** The PASS
+cell names `X-Scope-OrgID` queries and a mimir/cortex row-policy fixture.
+Cerberus has no tenant header: its deployment model for a mimir-cortex
+migration is one cerberus per tenant, each bound to that tenant's own CH
+database via `CERBERUS_CH_DATABASE`, which is the boundary the scenario plants
+across and reads against. For the same reason the per-tenant read budget under
+test is the per-process `CERBERUS_QUERY_MAX_SAMPLES`
+(`TestMigrationTier1SampleBudgetIsPinned` holds the scenario's derivation equal
+to the compose stack's setting). The metadata half is carried by
+`/api/v1/label/__name__/values` and `/api/v1/labels` rather than `/series`;
+both absence claims are gated on their positive control having observed a
+populated surface in the same run, so an empty answer fails instead of reading
+as perfect isolation.
 
 ## 7. Archetype seed profiles
 
 Eight archetypes, each a directory named for the archetype under
 `test/e2e/migration/archetypes`, contributing `rules/` (recording+alerting),
-`dashboards/` (exported Grafana
-JSON), `seed/` (an OTLP metric generator config **and** the Prometheus-side
-synthetic exposition/scrape config, so the dual-write is genuinely
-dual-sourced), and `expected/` (golden offline assertions).
+`dashboards/` (exported Grafana JSON), `seed/` (a **data declaration** — the
+service list, log-format list and metric table the shared seeder builds its
+fixture from), and `expected/` (golden offline assertions).
+
+`seed/` declares data, never a generator per backend. One declaration produces
+one in-memory fixture, and the seeder writes that fixture to both sides. Two
+independent sample paths — say a Prometheus scrape config alongside an OTLP
+generator — cannot land identical timestamps, and the comparator keys samples
+by exact timestamp, so a second path injects sample-level skew by construction
+into the one place ground truth exists.
 
 | Archetype             | Representative seed                                                                                                                                                            | Hotspots it forces                                                                                                                                   | Feeds                                |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
@@ -501,21 +1243,30 @@ dual-sourced), and `expected/` (golden offline assertions).
 Cheapest-first, so value lands before the heavy infra, and each phase's
 assertions become the trust anchor the next depends on.
 
-**Phase 1 — Tier-0 offline (build first).** Scenario manifest + coverage
-ratchet + `migration-e2e.mjs` + the `migration-e2e.yml` skeleton running Tier-0
-only. Scenarios MIG-01, MIG-03, MIG-04, MIG-05, MIG-10 (render half), MIG-14
-(lookback compute), MIG-26 (gate compute), plus the `gate` fold. Lands the eight
-archetype `rules/` + `dashboards/` + `expected/` fixtures (the seed telemetry
-generators come in Phase 2). Dependencies: none beyond the merged CLI — no
-Docker, seconds to run, so it ships and starts catching regressions immediately.
+**Phase 1 — Tier-0 offline (build first).** The `godog` runner + the step
+library + `test/e2e/migration/cmd/scenarios/` + the coverage ratchet +
+`migration-e2e.mjs` + the
+`migration-e2e.yml` skeleton running Tier-0 only. Scenarios MIG-01, MIG-03,
+MIG-04, MIG-05, MIG-10 (render half), MIG-14 (lookback compute), MIG-26 (gate
+compute), plus the `gate` fold. Lands the eight archetype `rules/` +
+`dashboards/` + `expected/` fixtures (the seed telemetry generators come in
+Phase 2). Dependencies: none beyond the merged CLI — no Docker, seconds to run,
+so it ships and starts catching regressions immediately.
 
-**Phase 2 — Tier-1 dual-backend.** `docker-compose.dual.yml` (Prometheus + OTel
-collector + ClickHouse + cerberus) + collector config + the per-archetype
-`seed/` generators (incl. the pod-restart counter-reset + `container_id`-churn
-seeder). Scenarios MIG-02, MIG-06, MIG-07, MIG-08, MIG-10 (diff half), MIG-11,
-MIG-12, MIG-13 (read-back half), MIG-14 (live TTL), MIG-15, MIG-16, MIG-17,
-MIG-20, MIG-22, MIG-23, MIG-25, MIG-26 (live TTL). A **Phase 2b** three-signal
-variant adds Loki + Tempo + Grafana for MIG-21. Dependencies: Phase-1 corpora
+These seven scenarios are entirely predicate kinds 1 and 2, so Phase 1 also
+fixes the scenario language cheaply: it proves the tag vocabulary, the
+strict-mode + `.feature` lint discipline, and the "relation named in prose,
+arithmetic in Go" split against real scenarios before the heavier tiers commit
+to them. `tolerances/` stays empty until Phase 2 — the first ε is derived from a
+measured margin on a live backend, never guessed ahead of one.
+
+**Phase 2 — Tier-1 dual-backend.** `docker-compose.dual.yml` (Prometheus,
+Loki, Tempo, OTel collector, ClickHouse, cerberus) + collector config + the
+per-archetype `seed/` declarations (incl. the pod-restart counter-reset +
+`container_id`-churn shape). Scenarios MIG-02, MIG-06, MIG-07, MIG-08, MIG-10
+(diff half), MIG-11, MIG-12, MIG-13 (read-back half), MIG-14 (live TTL),
+MIG-15, MIG-16, MIG-17, MIG-20, MIG-21, MIG-22, MIG-23, MIG-25, MIG-26 (live
+TTL). Dependencies: Phase-1 corpora
 feed `verify --corpus`; reuses e2e.yml's free-disk-space + docker-hub-login +
 log-dump patterns. MIG-08's faults are `docker compose kill/pause/stop` on the
 compose stack — the Layer-13 `chaos-run.mjs` primitives are k3d/NetworkPolicy

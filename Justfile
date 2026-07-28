@@ -77,15 +77,27 @@ migrate *ARGS:
 
 # === Test ===
 
-# Run unit + spec tests with race detector.
+# Run unit + spec tests with race detector, then type-check the build-tagged
+# lanes no other recipe compiles. `go vet` typechecks, so a rename in an
+# untagged package that breaks a `migration_tier1` or `migration_tier2`
+# assertion fails HERE, in the required `check` lane, instead of surfacing in
+# the scheduled `migration` workflow — the only lane that executes those
+# files. Two separate invocations, not one `-tags=migration_tier1,migration_tier2`:
+# the two tiers run against different compose stacks and never share a
+# process, and tier2_ruler_test.go's helpers are named to avoid colliding with
+# tier1_stack_test.go's only because both live in package migration — a single
+# combined vet call would silently start requiring that to keep holding.
 test:
     go test -race ./...
+    go vet -tags=migration_tier1 ./test/e2e/migration/...
+    go vet -tags=migration_tier2 ./test/e2e/migration/...
 
 # Run the internal/schema/ddl integration tests against a real ClickHouse
 # container (spun up via testcontainers-go). Requires Docker. Gated behind
 # the `integration` build tag so regular `just test` doesn't pull in
 # Docker.
 schema-ddl-test:
+    @just _pull-retry {{CH_TEST_IMAGE}} {{CH_TEST_IMAGE_PRIOR}}
     go test -race -tags=integration ./internal/schema/ddl/...
 
 # Run the TXTAR spec suite with the chDB-backed round-trip assertion
@@ -104,8 +116,16 @@ spec-chdb:
 # default install path). Mirrors the `chdb` CI job.
 # Includes ./internal/routerrules/... so the chDB cross-backend parity test
 # (parity_chdb_test.go) actually RUNS, not just compiles.
+# Includes ./internal/schema/ddl/... so the chDB-backed trace_id cross-table
+# index probe (trace_id_index_probe_chdb_test.go) actually RUNS under a
+# pass/fail CI gate, rather than only ever compiling under `chdb-build`'s
+# build+vet-only check or executing inside `just coverage`'s `|| true`-
+# shielded, non-required lane. Includes ./internal/solver/... so the A-vs-B
+# route memo chDB differential lane (avb_chdb_lane_test.go) actually RUNS the
+# parity proof against a real ClickHouse engine instead of only typechecking
+# under `go vet -tags chdb`.
 test-chdb:
-    go test -tags chdb -count=1 ./internal/chclienttest/... ./internal/api/... ./internal/routerrules/... ./test/consumer-corpus/...
+    go test -tags chdb -count=1 ./internal/chclienttest/... ./internal/api/... ./internal/routerrules/... ./internal/schema/ddl/... ./internal/solver/... ./test/consumer-corpus/...
 
 # Run the chDB-tagged property tests (rapid + from-scratch oracle).
 # Requires libchdb.so (see `just chdb-install`). Local default is rapid's
@@ -141,6 +161,7 @@ perf-profile OUT="perf-profile.json" TOP="40":
 # ClickHouse container. Requires Docker. Gated behind the `integration`
 # build tag so regular `just test` doesn't pull in Docker.
 chclient-integration:
+    @just _pull-retry {{CH_TEST_IMAGE}}
     go test -race -tags=integration ./internal/chclient/...
 
 # Run the strict-scan differential: execute the matrix-shaped spec golden
@@ -152,6 +173,7 @@ chclient-integration:
 # `integration` build tag. See test/spec/strictscan_integration_test.go and
 # .github/workflows/strict-scan.yml.
 strict-scan-test:
+    @just _pull-retry {{CH_TEST_IMAGE}}
     go test -tags=integration -count=1 -run TestStrictScanDifferential ./test/spec/...
 
 # Run the router-corpus real-CH integration tests: the offline corpus WRITE
@@ -164,6 +186,7 @@ strict-scan-test:
 # Requires Docker; gated behind the `integration` build tag. See
 # internal/routerrules/realch_integration_test.go and strict-scan.yml.
 router-corpus-integration:
+    @just _pull-retry {{CH_TEST_IMAGE}}
     go test -tags=integration -count=1 -run 'RealClickHouse' ./internal/routerrules/... ./internal/optcorpus/...
 
 # Run the TraceQL spans-scan resource-bound real-CH guard (PR #1154): lowers +
@@ -176,7 +199,21 @@ router-corpus-integration:
 # behind the `integration` build tag. See
 # test/spec/traces_scan_resource_bound_integration_test.go and strict-scan.yml.
 traces-scan-bound-integration:
+    @just _pull-retry {{CH_TEST_IMAGE}}
     go test -tags=integration -count=1 -run TestTracesScanResourceBoundRealCH ./test/spec/...
+
+# Run the solver's mandatory per-shard memory-apportionment real-CH guard:
+# proves Executor.runShard's max_memory_usage WithQuerySetting override is
+# actually honored by a real ClickHouse over clickhouse-go/v2, not just
+# accepted and silently ignored (chDB is known-lenient about settings, the
+# same class of blind spot the strict-scan lane documents for type
+# coercion). A deliberately tiny per-shard budget must fail with CH's own
+# memory-limit error; a generous one on the identical query must succeed.
+# Requires Docker; gated behind the `integration` build tag. See
+# internal/solver/executor_realch_integration_test.go and strict-scan.yml.
+solver-memory-apportion-integration:
+    @just _pull-retry {{CH_TEST_IMAGE}}
+    go test -tags=integration -count=1 -run TestExecutor_PerShardMaxMemoryUsage_RealClickHouse ./internal/solver/...
 
 # Run the FuzzParse target for one parser head for a bounded duration.
 # Usage: `just fuzz QL=promql DURATION=60s` (defaults).
@@ -528,6 +565,20 @@ E2E_EXTERNAL_IMAGES := "clickhouse/clickhouse-server:26.5-alpine ghcr.io/open-te
 # e2e values), so the exact bundled-CH tag MUST be imported here.
 E2E_BWC_IMAGES := "minio/minio:RELEASE.2025-09-07T16-13-09Z minio/mc:RELEASE.2025-08-13T08-35-41Z clickhouse/clickhouse-server:26.3"
 
+# ClickHouse images the `-tags=integration` Go tests start through
+# testcontainers. testcontainers does the pull itself, single-attempt, so a slow
+# Docker Hub fails those lanes the same way it failed the compose lanes — the
+# `schema-ddl` job died on a `clickhouse-server:25.8-alpine` manifest HEAD during
+# the v1.13.0 release window. Acquiring the images up front makes that pull
+# retryable: testcontainers reuses an image already in the daemon.
+#
+# CH_TEST_IMAGE_PRIOR is the older server the replicated-DDL test pins to prove
+# the DDL still applies on the previous supported line, so only that lane needs
+# it. TestIntegrationImagePinsMatchTheJustfile holds both against the literals in
+# the test sources.
+CH_TEST_IMAGE := "clickhouse/clickhouse-server:25.8-alpine"
+CH_TEST_IMAGE_PRIOR := "clickhouse/clickhouse-server:24.8-alpine"
+
 # k3s node image for the k3d clusters. Pinned (k3d otherwise picks a default tag
 # per k3d version) so we pull ONE known tag with retry and hand it to
 # `k3d cluster create --image` — k3d then boots from the host-cached copy
@@ -569,6 +620,32 @@ _pull-retry +IMAGES:
         done; \
         [ "$ok" = 1 ] || { echo "ERROR: docker pull $img failed after 5 attempts" >&2; exit 1; }; \
     done
+
+# Acquire every image a compose stack needs, with retry, BEFORE `up` reaches for
+# them. `docker compose up` pulls what it is missing but has no retry of its own,
+# so one Docker Hub timeout ("context deadline exceeded" on a manifest HEAD)
+# fails the whole lane — which is how the v1.13.0 release's Tier-1 leg died on a
+# transient `prom/prometheus` fetch. `_pull-retry` already solved this for the
+# k3d lanes; the compose lanes just weren't going through it.
+#
+# Buildable services are skipped via compose's own `--ignore-buildable`, which
+# reads the `build:` sections in the model rather than guessing from what the
+# daemon happens to hold. Guessing is what broke Tier-2 on run 30281594098:
+# `dead-end-receiver` is built by compose during `up`, so it is absent from the
+# daemon at pre-pull time and a presence check classified it as "needs pulling"
+# — `cerberus-migration-tier2:dead-end-receiver` exists in no registry, so the
+# pull failed five times and took the lane with it. Whether an image is
+# *pullable* is a property of the compose model, not of daemon state.
+_compose-pull-retry +FILES:
+    @args=""; for f in {{FILES}}; do args="$args -f $f"; done; \
+    echo "==> pre-pulling compose images (retry — Docker Hub flaky from CI)"; \
+    ok=0; \
+    for attempt in 1 2 3 4 5; do \
+        echo "    docker compose pull (attempt $attempt)"; \
+        docker compose $args pull --ignore-buildable --policy missing && { ok=1; break; }; \
+        sleep $((attempt * 3)); \
+    done; \
+    [ "$ok" = 1 ] || { echo "ERROR: docker compose pull failed after 5 attempts" >&2; exit 1; }
 
 e2e-up: e2e-down
     @echo "==> pre-pulling k3s node image (retry — Docker Hub flaky from CI)"
@@ -929,6 +1006,26 @@ e2e-run:
     @echo "==> running Go E2E tests"
     go test -tags=e2e ./test/e2e/...
 
+# A godog suite driving `cerberus migrate` over committed fixtures — no
+# Docker, no backend, seconds.
+# Run the Tier-0 offline migration scenarios.
+migration-tier0:
+    @echo "==> running the tier-0 migration scenarios"
+    go test -tags=migration ./test/e2e/migration/tiers/tier0-offline/... -count=1 -v
+
+# Enumerate the Gherkin features into the JSON the coverage ratchet reads.
+migration-scenarios out="build/migration-scenarios.json":
+    @echo "==> enumerating migration scenarios into {{out}}"
+    mkdir -p build
+    go run ./test/e2e/migration/cmd/scenarios --out {{out}}
+
+# A golden is a reviewed artifact, so this refuses to run under CI; diff
+# every regenerated byte against the fixture's stated derivation.
+# Regenerate the Tier-0 migration goldens from the current tool behaviour.
+migration-golden:
+    @echo "==> regenerating the tier-0 migration goldens"
+    MIGRATION_UPDATE_GOLDENS=1 go test -tags=migration ./test/e2e/migration/tiers/tier0-offline/... -count=1
+
 # Run the startup-speed benchmark: spawn cerberus and measure wall-clock
 # time from process-start to first 200 OK on /healthz. Asserts < 2.5 s.
 # Requires a reachable ClickHouse at $CH_ADDR (default 127.0.0.1:9000);
@@ -1215,6 +1312,265 @@ compat-traceql-down:
 # files for each head land under compatibility/*/reports/ regardless.
 compat-all: compat-promql compat-logql compat-traceql
 
+# === Migration lane — Tier-1 dual-backend substrate (Layer 14) ===
+#
+# The pinned reference stack `cerberus migrate verify` replays a harvested
+# corpus against: reference Prometheus + Loki + Tempo alongside one ClickHouse,
+# one OTel collector (the sole schema authority) and one cerberus serving all
+# three heads. Explicit lifecycle verbs plus a composite, mirroring the e2e-*
+# shape; the `tier1` prefix leaves room for the ruler tier without renaming.
+
+# The image tag the migration stacks run when no released artifact is supplied.
+# Held equal to the `${CERBERUS_IMAGE:-…}` default in
+# tiers/tier1-dual/docker-compose.dual.yml by
+# test/regression/migration_tier1_test.go, so the recipe below and the compose
+# file cannot disagree about which tag "locally built" means.
+MIGRATION_LOCAL_IMAGE := "cerberus:migration-tier1"
+
+# Put the cerberus image the migration stacks run into the local Docker daemon —
+# the SINGLE acquisition point, shared by CI and local dev.
+#
+# Two paths, decided by CERBERUS_IMAGE alone: unset (every local run, every PR /
+# dispatch / push CI run) it builds MIGRATION_LOCAL_IMAGE from the repo-root
+# Dockerfile.local — whose final unnamed stage IS the cerberus image, so no
+# `--target` is needed — and the stack proves this tree. Set (release.yml's
+# artifact lane) it pulls that released tag and the stack proves the artifact.
+#
+# This exists because the compose up path deliberately cannot acquire the image
+# itself: `pull_policy: never` and no `--build` on the up recipes are what keep
+# a release run from recompiling the source tree over the released image.
+migration-cerberus-image:
+    @local_tag='{{MIGRATION_LOCAL_IMAGE}}'; \
+    img="${CERBERUS_IMAGE:-$local_tag}"; \
+    if [ "$img" = "$local_tag" ]; then \
+        echo "==> migration cerberus image: build $img from Dockerfile.local"; \
+        docker build -f Dockerfile.local -t "$img" .; \
+    else \
+        echo "==> migration cerberus image: pull $img"; \
+        just _pull-retry "$img"; \
+    fi
+
+# Bring the Tier-1 stack up and wait for every healthcheck to pass. The cerberus
+# image is acquired first by migration-cerberus-image; there is deliberately no
+# `--build` here, because `--build` forces a source build regardless of
+# `pull_policy` and that is precisely how a released image gets silently
+# replaced by a recompile of whatever tree the runner has checked out.
+# The teardown is a sub-invocation rather than a `migration-tier1-up:
+# migration-tier1-down` dependency on purpose: just runs a recipe at most once
+# per invocation, so declaring it as a dependency would consume the trailing
+# `migration-tier1-down` of the `migration-tier1` composite and leave the stack
+# running after a clean lane. Seeding an already-seeded stack is the failure
+# this closes — a run aborted by a failing assertion never reaches teardown,
+# and a second seed into the same live window collides on every sample instant.
+# migration-cerberus-image is a sub-invocation for the same reason.
+migration-tier1-up:
+    @just migration-tier1-down
+    @just migration-cerberus-image
+    @just _compose-pull-retry test/e2e/migration/tiers/tier1-dual/docker-compose.dual.yml
+    @echo "==> migration tier-1 stack up"
+    docker compose -f test/e2e/migration/tiers/tier1-dual/docker-compose.dual.yml \
+        up --wait --wait-timeout 300
+
+# Every archetype an `@tier1` scenario actually reads fixture data from:
+# MIG-02/06/07/08 read kube-prometheus-stack, every other `@tier1` scenario
+# reads three-signal (see the `@archetype:` tags in
+# test/e2e/migration/features/*.feature). migration-tier1-seed's empty
+# default seeds all of them into ONE compose-stack lifecycle — bringing the
+# stack up twice in one CI run just to seed a second archetype costs another
+# full rebuild + boot + healthcheck wait for no reason.
+MIGRATION_TIER1_ARCHETYPES := "three-signal kube-prometheus-stack"
+
+# The services each migration-tier*-logs recipe dumps, and how many trailing
+# lines it quotes per service. The Tier-2 list is Tier-1's plus the ruler leg,
+# spelled out rather than derived from `compose config --services` so a service
+# silently dropped from a compose file shows up as a missing dump rather than a
+# quietly shorter one. 200 lines carries a boot failure's stack or a Grafana
+# provisioning rejection while keeping ten services readable in a job log.
+MIGRATION_TIER1_SERVICES := "clickhouse otel-collector prometheus loki tempo cerberus"
+MIGRATION_TIER2_SERVICES := MIGRATION_TIER1_SERVICES + " grafana relay-prom otel-collector-writeback dead-end-receiver"
+MIGRATION_LOG_TAIL := "200"
+
+# Archetypes sharing one live stack are kept apart by their IDENTITIES, not by
+# their windows: every archetype in MIGRATION_TIER1_ARCHETYPES declares trace
+# service names, metric names and a log job that no other one declares, so all
+# of them can occupy the same fixture window without any search seeing another
+# archetype's data. test/regression/migration_tier1_test.go enforces that
+# pairwise disjointness, so adding a ninth archetype that reuses a name fails
+# the required `check` lane rather than a 45-minute Docker job.
+#
+# Pushing each archetype into its own earlier window (cmd/seed's
+# --window-offset) was the previous mechanism and is arithmetically impossible
+# for more than one archetype: disjoint windows need an offset of at least
+# seed.SeedWindow (30m), and reference Tempo's 1h wal.ingestion_time_range_slack
+# rejects any offset where offset + SeedWindow >= 1h. Every value satisfying one
+# constraint violates the other, so the second archetype could never seed. The
+# flag remains on cmd/seed — it is a real capability with a correct guard — but
+# nothing here uses it.
+
+# Load the deterministic all-signal fixture into the running stack: one
+# in-memory fixture per archetype, each written twice — directly into
+# ClickHouse and into the reference Prometheus / Loki / Tempo — so both sides
+# of a parity diff are comparable by construction. Publishes one manifest per
+# archetype: three-signal's stays at the historical unsuffixed
+# `manifest.json` path (the plain-Go substrate self-check in
+# tier1_parity_test.go hardcodes that exact path), every other archetype gets
+# `manifest-<archetype>.json`. A Tier-1 scenario tagged `@archetype:<name>`
+# reads exactly that archetype's manifest (test/e2e/migration/lib/live.go's
+# LoadManifest), so it always sees its own window and metric names.
+#
+# `archetype` seeds ONLY that one archetype — for iterating on a single story
+# locally once the stack is already up, e.g.
+# `just migration-tier1-seed kube-prometheus-stack`. Its empty default seeds
+# every archetype MIGRATION_TIER1_ARCHETYPES lists, which is what the
+# canonical `just migration-tier1` composite (and the CI migration-tier1 job)
+# drives — the whole `@tier1` scenario set is green off one seed pass, not
+# just whichever archetype happened to be seeded last.
+migration-tier1-seed archetype="":
+    @archetypes="{{archetype}}"; \
+    [ -n "$archetypes" ] || archetypes="{{MIGRATION_TIER1_ARCHETYPES}}"; \
+    for a in $archetypes; do \
+        manifest="test/e2e/migration/.out/manifest.json"; \
+        [ "$a" = "three-signal" ] || manifest="test/e2e/migration/.out/manifest-$a.json"; \
+        echo "==> migration tier-1 seed ($a, manifest $manifest)"; \
+        go run ./test/e2e/migration/cmd/seed \
+            --fixture test/e2e/migration/archetypes/$a/seed/fixture.json \
+            --manifest "$manifest"; \
+    done
+
+# Assert the Tier-1 substrate contract against the seeded stack: the collector
+# provisioned the OTel schema, cerberus serves all three heads off it, each
+# reference backend returns exactly what was written to it, both sides hold the
+# same telemetry over the manifest window, and a deliberately injected
+# disagreement is observed.
+#
+# Two SEPARATE `go test` invocations, in this exact order, not one
+# `./test/e2e/migration/...` sweep: the root package's negative control
+# (`TestTier1Parity/negative_control_the_lane_can_see_disagreement`)
+# deliberately and PERMANENTLY corrupts ClickHouse with an extra gauge series
+# to prove drift is observable — see test/e2e/migration/seed/drift.go. Nothing
+# undoes that injection, and go test gives no ordering guarantee across
+# packages in one invocation, so a single sweep makes the Gherkin corpus
+# replay's diverge-zero assertion order-dependent: it must read the seeded
+# stack before the negative control ever touches it, never after.
+migration-tier1-run:
+    @echo "==> migration tier-1 dual-backend Gherkin scenarios"
+    go test -tags=migration_tier1 -count=1 ./test/e2e/migration/tiers/tier1-dual/...
+    @echo "==> migration tier-1 substrate + parity assertions"
+    go test -tags=migration_tier1 -count=1 ./test/e2e/migration/
+
+# Dump the Tier-1 stack's container state and per-service log tail on demand.
+# The CI job runs this on failure BEFORE teardown, so a red run carries the
+# evidence instead of a bare assertion message; teardown then deletes the
+# containers this reads from, which is why that ordering matters. Every command
+# is `|| true`-guarded: a dump must never turn a lane red on its own, nor mask
+# the real failure with a container that has already exited.
+migration-tier1-logs:
+    @echo "==> migration tier-1 compose state"; \
+    docker compose -f test/e2e/migration/tiers/tier1-dual/docker-compose.dual.yml ps || true; \
+    for svc in {{MIGRATION_TIER1_SERVICES}}; do \
+        echo "==> migration tier-1 logs: $svc"; \
+        docker compose -f test/e2e/migration/tiers/tier1-dual/docker-compose.dual.yml \
+            logs --tail={{MIGRATION_LOG_TAIL}} "$svc" || true; \
+    done
+
+# Tear the Tier-1 stack down. `-v` is mandatory, not cosmetic: the reference
+# images declare their own VOLUMEs, and a surviving volume would carry one
+# run's data into the next.
+migration-tier1-down:
+    @echo "==> migration tier-1 stack down"
+    docker compose -f test/e2e/migration/tiers/tier1-dual/docker-compose.dual.yml \
+        down -v --remove-orphans
+
+# Full Tier-1 lifecycle. Fails fast on the first non-zero recipe.
+migration-tier1: migration-tier1-up migration-tier1-seed migration-tier1-run migration-tier1-down
+
+# === Migration lane — Tier-2 ruler substrate (Layer 14) ===
+#
+# The Tier-1 stack plus a real query-only external ruler (Grafana-managed
+# alerting) pointed at cerberus, and the dead-end webhook receiver its one
+# contact point routes to. Mirrors the Tier-1 lifecycle shape exactly — see
+# the comments on the migration-tier1-* recipes above for the rationale each
+# one shares with its tier2 counterpart.
+
+# Bring the Tier-2 stack up: Tier-1's compose file plus tier2-ruler's, merged
+# via the standard multi-`-f` invocation so both sets of services land in the
+# SAME compose project (docker-compose.ruler.yml deliberately declares no
+# `name:` of its own — see that file's header comment).
+#
+# Same image contract as migration-tier1-up: acquire once via
+# migration-cerberus-image, never `--build`. The ruler tier adds services on top
+# of Tier-1's `cerberus`, it does not declare a second one, so this stack runs
+# exactly the image that recipe put in the daemon.
+migration-tier2-up:
+    @just migration-tier2-down
+    @just migration-cerberus-image
+    @just _compose-pull-retry test/e2e/migration/tiers/tier1-dual/docker-compose.dual.yml \
+        test/e2e/migration/tiers/tier2-ruler/docker-compose.ruler.yml
+    @echo "==> migration tier-2 stack up"
+    docker compose -f test/e2e/migration/tiers/tier1-dual/docker-compose.dual.yml \
+        -f test/e2e/migration/tiers/tier2-ruler/docker-compose.ruler.yml \
+        up --wait --wait-timeout 300
+
+# Tier-2 runs against the same seeded window Tier-1 does — the ruler tier
+# adds Grafana-managed alerting on top of the SAME cerberus/ClickHouse pair,
+# not a second one — so this is the identical seed step, not a second corpus.
+migration-tier2-seed:
+    @echo "==> migration tier-2 seed"
+    go run ./test/e2e/migration/cmd/seed \
+        --fixture test/e2e/migration/archetypes/three-signal/seed/fixture.json \
+        --manifest test/e2e/migration/.out/manifest.json
+
+# Assert the Tier-2 substrate contract: Grafana provisioned the rule fixture
+# (kube-prometheus-stack's recording rule + NodeCPUSaturation alert, plus the
+# MIG-18 fire/resolve probe) without error, its alert rules evaluate against
+# cerberus for real, and a fired notification actually reaches the dead-end
+# receiver.
+#
+# Two SEPARATE `go test` invocations, in this exact order, not one
+# `./test/e2e/migration/...` sweep — the same reason migration-tier1-run is
+# split, with a different shared resource. Both packages carry the
+# migration_tier2 tag and both drive the ONE dead-end receiver, and each
+# asserts a notification arrived by reading the receiver's count before its own
+# trigger and polling for a rise. Run concurrently (go test's default is one
+# process per package) those two deltas observe each other's notifications, so
+# each can be satisfied by the other's traffic. Sequencing them makes each
+# delta bracket only its own trigger. Gherkin first, substrate second, mirroring
+# migration-tier1-run: the Gherkin corpus reads the receiver's captured stream
+# for MIG-18's fire/resolve edges, and the substrate self-check's synthetic
+# test notification is one more entry in that stream.
+migration-tier2-run:
+    @echo "==> migration tier-2 ruler Gherkin scenarios"
+    go test -tags=migration_tier2 -count=1 ./test/e2e/migration/tiers/tier2-ruler/...
+    @echo "==> migration tier-2 substrate assertions"
+    go test -tags=migration_tier2 -count=1 ./test/e2e/migration/
+
+# Dump the Tier-2 stack's container state and per-service log tail — the ruler
+# leg included, since a Tier-2 failure is usually Grafana rejecting the rule
+# fixture or the write-back bridge dropping a sample. See
+# migration-tier1-logs' comment for the ordering-before-teardown rationale.
+migration-tier2-logs:
+    @echo "==> migration tier-2 compose state"; \
+    docker compose -f test/e2e/migration/tiers/tier1-dual/docker-compose.dual.yml \
+        -f test/e2e/migration/tiers/tier2-ruler/docker-compose.ruler.yml ps || true; \
+    for svc in {{MIGRATION_TIER2_SERVICES}}; do \
+        echo "==> migration tier-2 logs: $svc"; \
+        docker compose -f test/e2e/migration/tiers/tier1-dual/docker-compose.dual.yml \
+            -f test/e2e/migration/tiers/tier2-ruler/docker-compose.ruler.yml \
+            logs --tail={{MIGRATION_LOG_TAIL}} "$svc" || true; \
+    done
+
+# Tear the Tier-2 stack down. `-v` is mandatory — see migration-tier1-down's
+# comment; the same reference-image VOLUME concern applies here since this
+# compose invocation includes the Tier-1 file too.
+migration-tier2-down:
+    @echo "==> migration tier-2 stack down"
+    docker compose -f test/e2e/migration/tiers/tier1-dual/docker-compose.dual.yml \
+        -f test/e2e/migration/tiers/tier2-ruler/docker-compose.ruler.yml \
+        down -v --remove-orphans
+
+# Full Tier-2 lifecycle. Fails fast on the first non-zero recipe.
+migration-tier2: migration-tier2-up migration-tier2-seed migration-tier2-run migration-tier2-down
+
 # === Release (controlled local cut) ===
 #
 # These mirror prepare-release.yml for when the workflow_dispatch isn't
@@ -1249,7 +1605,7 @@ release-prep version chart_bump="patch":
     gh pr create --base main --head "$branch" \
         --title "chore(release): cerberus v{{version}} / chart ${chart}" \
         --body-file release-pr-body.md
-    echo "Opened release PR on $branch. After it merges + main is green: just release-tag {{version}}"
+    echo "Opened release PR on $branch. MERGING it publishes — release.yml runs on push-to-main, gates on the staged version bumps, and creates v{{version}} itself. Do not tag by hand."
 
 # Create/switch to the release/<major>.<minor>.x maintenance line off the
 # latest matching tag, ready for cherry-picking fix: commits to backport.
@@ -1265,8 +1621,9 @@ backport-line minor:
     echo "On release/{{minor}}.x (off $base). Cherry-pick the fix commits, then: just release-prep-backport <{{minor}}.Z>"
 
 # Stage a backport release on the current release/X.Y.x branch (after the
-# fix: commits are cherry-picked) and push the branch. Tag afterward with
-# `just release-tag`. No PR — the maintenance line is pushed + tagged.
+# fix: commits are cherry-picked) and push the branch. Pushing IS the trigger:
+# release.yml runs on `release/*.x` pushes, gates on the staged version bumps,
+# and creates the tag itself. No PR, and no manual tag.
 # Usage: just release-prep-backport 1.3.2
 release-prep-backport version chart_bump="patch":
     #!/usr/bin/env bash
@@ -1280,16 +1637,12 @@ release-prep-backport version chart_bump="patch":
     git add deploy/helm/cerberus/Chart.yaml deploy/helm/cerberus/README.md CHANGELOG.md
     git commit -m "chore(release): cerberus v{{version}} / chart ${chart}"
     git push -u origin "$(git rev-parse --abbrev-ref HEAD)"
-    echo "Staged v{{version}} on $(git rev-parse --abbrev-ref HEAD). After main is green: just release-tag {{version}}"
+    echo "Pushed v{{version}} to $(git rev-parse --abbrev-ref HEAD) — that push IS the trigger; release.yml builds, publishes, and tags. Do not tag by hand."
 
-# Tag the current HEAD as v<version> and push it (triggers release.yml).
-# Guards that HEAD's chart appVersion matches, so a tag can't drift from
-# the staged release commit. Usage: just release-tag 1.4.0
-release-tag version:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    app="$(awk -F'"' '/^appVersion:/{print $2; exit}' deploy/helm/cerberus/Chart.yaml)"
-    test "$app" = "{{version}}" || { echo "HEAD appVersion=$app != {{version}} — run release-prep first"; exit 1; }
-    git tag "v{{version}}"
-    git push origin "v{{version}}"
-    echo "Pushed tag v{{version}} — release.yml will build + publish."
+# There is deliberately no `release-tag` recipe. release.yml's raw-tag trigger
+# was retired in favour of publish-on-merge, and `release-version-gate.mjs`
+# decides whether to publish by asking whether `v<appVersion>` already exists.
+# So pre-creating the tag by hand does not start a release — it PERMANENTLY
+# cancels one: the gate sees the tag, sets publish=false, and goreleaser,
+# publish and chart-release all skip. No job fails, and nothing ships.
+# `test/regression/release_gate_test.go` keeps the recipe from coming back.

@@ -10,12 +10,15 @@ import (
 	"time"
 
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/prometheus/model/labels"
 	promparser "github.com/prometheus/prometheus/promql/parser"
 
 	"github.com/tsouza/cerberus/internal/api/format"
 	"github.com/tsouza/cerberus/internal/chclient"
+	"github.com/tsouza/cerberus/internal/chplan"
 	"github.com/tsouza/cerberus/internal/chsql"
 	"github.com/tsouza/cerberus/internal/promql"
+	"github.com/tsouza/cerberus/internal/schema"
 )
 
 // maxMetricCandidatesPerQuery bounds how many matcher variants the
@@ -321,7 +324,7 @@ func (h *Handler) handleLabels(w http.ResponseWriter, r *http.Request) {
 	if len(matchers) == 0 {
 		names, err = h.fetchLabelNames(r.Context(), startT, endT, nowAnchored)
 	} else {
-		names, err = h.fetchLabelNamesMatched(r.Context(), matchers, startT, endT)
+		names, err = h.fetchLabelNamesMatched(r.Context(), matchers, startT, endT, nowAnchored)
 	}
 	if err != nil {
 		h.respondError(w, err)
@@ -393,7 +396,7 @@ func (h *Handler) handleLabelValues(w http.ResponseWriter, r *http.Request) {
 	if len(matchers) == 0 {
 		values, err = h.fetchLabelValues(r.Context(), name, startT, endT, nowAnchored)
 	} else {
-		values, err = h.fetchLabelValuesMatched(r.Context(), name, matchers, startT, endT)
+		values, err = h.fetchLabelValuesMatched(r.Context(), name, matchers, startT, endT, nowAnchored)
 	}
 	if err != nil {
 		h.respondError(w, err)
@@ -719,6 +722,11 @@ func (h *Handler) handleSeries(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, ErrBadData, err)
 		return
 	}
+	// nowAnchored mirrors handleLabels / handleLabelValues: with no explicit
+	// upper bound the effective window ends "now", so any name enumeration the
+	// matcher fan-out needs can answer from the max(TimeUnix) aggregating
+	// projection instead of a WHERE-bounded scan.
+	nowAnchored := endT.IsZero()
 	startT, endT = h.boundMetadataWindow(startT, endT)
 
 	// Two-layer matcher fan-out — `expandUnderscoredMetricNameMatcher`
@@ -733,7 +741,11 @@ func (h *Handler) handleSeries(w http.ResponseWriter, r *http.Request) {
 	// dedup below folds into distinct label sets — same series returned,
 	// N round-trips → 1. Pathologically broad probes chunk into ⌈N/K⌉
 	// bounded queries (still ≪ N); see fetchSeries.
-	variants := h.matcherVariants(matchers)
+	variants, err := h.expandMetadataMatchers(r.Context(), matchers, startT, endT, nowAnchored)
+	if err != nil {
+		h.respondError(w, err)
+		return
+	}
 	sets, err := h.fetchSeries(r.Context(), variants, startT, endT)
 	if err != nil {
 		h.respondError(w, err)
@@ -896,17 +908,12 @@ func (h *Handler) fetchMetricNameValues(ctx context.Context, start, end time.Tim
 		values = normalizeMetricValues(bare)
 	}
 	if histogramTable != "" {
-		sql := h.metricNamesSQL([]string{histogramTable}, start, end, nowAnchored)
-		hist, err := timeCH(ctx, func() ([]string, error) {
-			return h.Client.QueryStrings(ctx, sql)
-		})
+		bases, err := h.histogramBaseNames(ctx, start, end, nowAnchored)
 		if err != nil {
-			return nil, &apiError{Kind: ErrInternal, Err: err, Status: http.StatusBadGateway}
+			return nil, err
 		}
-		for _, base := range normalizeMetricValues(hist) {
-			for _, suf := range []string{"_bucket", "_count", "_sum"} {
-				values = append(values, base+suf)
-			}
+		for _, base := range bases {
+			values = append(values, promql.HistogramSyntheticNames(base, h.Schema)...)
 		}
 	}
 	// Cross-group dedupe: a sum-table counter that already carries a
@@ -925,6 +932,33 @@ func (h *Handler) fetchMetricNameValues(ctx context.Context, start, end time.Tim
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// histogramBaseNames enumerates the classic-histogram BASE names carrying data
+// in [start,end], normalised to Prom metric-name grammar. It is the one place
+// the "which histogram families exist" question is answered: the `__name__`
+// catalog expands these into the synthetic companion names it advertises, and
+// the metadata matcher fan-out resolves unpinned `__name__` matchers against
+// the same set, so the names a client can discover and the names a matcher can
+// select are the same set by construction.
+//
+// The enumeration inherits the endpoint's bounded window — the request's own
+// [start,end], or the default retention horizon when it supplied none (see
+// boundMetadataWindow) — so it partition-prunes exactly like every other
+// metadata arm. It returns nil when no distinct histogram table is configured.
+func (h *Handler) histogramBaseNames(ctx context.Context, start, end time.Time, nowAnchored bool) ([]string, error) {
+	_, histogramTable := h.catalogNameTables()
+	if histogramTable == "" {
+		return nil, nil
+	}
+	sql := h.metricNamesSQL([]string{histogramTable}, start, end, nowAnchored)
+	names, err := timeCH(ctx, func() ([]string, error) {
+		return h.Client.QueryStrings(ctx, sql)
+	})
+	if err != nil {
+		return nil, &apiError{Kind: ErrInternal, Err: err, Status: http.StatusBadGateway}
+	}
+	return normalizeMetricValues(names), nil
 }
 
 // catalogNameTables partitions the configured metric tables into the
@@ -971,7 +1005,9 @@ func (h *Handler) catalogNameTables() (bareTables []string, histogramTable strin
 // — would see only `__name__` and render "Unable to fetch labels".
 // Non-histogram inputs short-circuit through the no-op (single-element)
 // return of the expander.
-func (h *Handler) fetchLabelNamesMatched(ctx context.Context, matchers []string, start, end time.Time) ([]string, error) {
+func (h *Handler) fetchLabelNamesMatched(
+	ctx context.Context, matchers []string, start, end time.Time, nowAnchored bool,
+) ([]string, error) {
 	// Fan-in batching (task #71): the variant fan-out across all matchers
 	// collapses into ONE combined query (chunked under CH's max_query_size
 	// when broad). Each variant lowers to its inner matcher SELECT; the
@@ -980,7 +1016,10 @@ func (h *Handler) fetchLabelNamesMatched(ctx context.Context, matchers []string,
 	// (⌈N/K⌉ for a pathologically broad probe), same distinct key set the
 	// per-arm loop collected. start/end bound the closed metadata window
 	// each variant scans (zero = whole table).
-	variants := h.matcherVariants(matchers)
+	variants, err := h.expandMetadataMatchers(ctx, matchers, start, end, nowAnchored)
+	if err != nil {
+		return nil, err
+	}
 	keys, err := h.labelKeysForMatchers(ctx, variants, start, end)
 	if err != nil {
 		return nil, err
@@ -1001,14 +1040,19 @@ func (h *Handler) fetchLabelNamesMatched(ctx context.Context, matchers []string,
 // otherwise lowers to a gauge-table scan and returns empty for any
 // histogram metric) also visits the three classic-histogram companion
 // variants. See expandBareHistogramMatcher for the rationale.
-func (h *Handler) fetchLabelValuesMatched(ctx context.Context, name string, matchers []string, start, end time.Time) ([]string, error) {
+func (h *Handler) fetchLabelValuesMatched(
+	ctx context.Context, name string, matchers []string, start, end time.Time, nowAnchored bool,
+) ([]string, error) {
 	// Fan-in batching (task #71): the variant fan-out across all matchers
 	// collapses into ONE combined query (chunked under CH's max_query_size
 	// when broad). Each variant's matched-row subquery is a UNION-ALL arm
 	// of the shared scan; the per-name value projection (the `__name__` /
 	// single-candidate / multi-candidate shapes) runs once over that union
 	// — N round-trips → 1 (⌈N/K⌉ for a pathologically broad probe).
-	variants := h.matcherVariants(matchers)
+	variants, err := h.expandMetadataMatchers(ctx, matchers, start, end, nowAnchored)
+	if err != nil {
+		return nil, err
+	}
 	vals, err := h.labelValuesForMatchers(ctx, name, variants, start, end)
 	if err != nil {
 		return nil, err
@@ -1042,10 +1086,13 @@ func (h *Handler) fetchLabelValuesMatched(ctx context.Context, name string, matc
 // UNION-ALL arm shared by the batched label-keys / label-values builders.
 // start/end anchor the matcher lowering's LWR window (zero-time falls back
 // to the lowering default).
-func (h *Handler) matcherArms(ctx context.Context, matchers []string, start, end time.Time) ([]chsql.Frag, error) {
+func (h *Handler) matcherArms(
+	ctx context.Context, matchers []string, start, end time.Time,
+	lowerCatalog func(context.Context, promparser.Expr, schema.Metrics, time.Time, time.Time) (chplan.Node, error),
+) ([]chsql.Frag, error) {
 	arms := make([]chsql.Frag, 0, len(matchers))
 	for _, m := range matchers {
-		innerSQL, args, err := h.matcherSQL(ctx, m, start, end)
+		innerSQL, args, err := h.catalogMatcherSQL(ctx, m, start, end, lowerCatalog)
 		if err != nil {
 			return nil, err
 		}
@@ -1054,32 +1101,36 @@ func (h *Handler) matcherArms(ctx context.Context, matchers []string, start, end
 	return arms, nil
 }
 
-// labelKeysForMatchers lowers each match[] selector variant, UNION-ALLs
-// their matched-row subqueries into one scan, and wraps the union in a
-// `SELECT DISTINCT arrayJoin(mapKeys(Attributes))` to extract the attribute
-// keys across all variants in a single CH round-trip (task #71).
+// labelKeysForMatchers lowers each match[] selector variant to a plan
+// that already projects its label NAMES (promql.LowerMetadataLabelNames),
+// UNION-ALLs those single-column subqueries into one scan, and dedupes
+// them with an outer `SELECT DISTINCT name` in a single CH round-trip
+// (task #71).
+//
+// The names come back in their storage spelling; the caller
+// (fetchLabelNamesMatched) folds them through the Prom label-name grammar
+// as it already does for every other name source.
 //
 // Bounded-batch-or-fallback: the variants are arm-capped into ⌈N/K⌉
 // chunks (chunkMatcherVariants); the rendered-size guard
 // (buildBoundedChunkSQL) then splits any chunk whose combined SQL still
-// breaches maxRenderedQueryBytes. The caller (fetchLabelNamesMatched)
-// re-dedupes via format.NormalizeLabelNames, so the per-query key sets can
-// overlap safely. An empty variant list yields no keys (and no query).
+// breaches maxRenderedQueryBytes. The caller re-dedupes via
+// format.NormalizeLabelNames, so the per-query key sets can overlap
+// safely. An empty variant list yields no keys (and no query).
 func (h *Handler) labelKeysForMatchers(ctx context.Context, matchers []string, start, end time.Time) ([]string, error) {
 	if len(matchers) == 0 {
 		return nil, nil
 	}
-	attrsCol := h.Schema.AttributesColumn
 	combine := func(arms []chsql.Frag) (string, []any) {
 		return chsql.NewQuery().
-			Select(chsql.As(arrayJoinMapKeysFrag(attrsCol), "name")).
+			Select(chsql.As(distinctIdent(promql.MetadataNameColumn), "")).
 			From(chsql.Paren(chsql.UnionAll(arms...))).
-			OrderBy(chsql.Col("name"), false).
+			OrderBy(chsql.Col(promql.MetadataNameColumn), false).
 			Build()
 	}
 	var all []string
 	for _, chunk := range chunkMatcherVariants(matchers) {
-		arms, err := h.matcherArms(ctx, chunk, start, end)
+		arms, err := h.matcherArms(ctx, chunk, start, end, promql.LowerMetadataLabelNames)
 		if err != nil {
 			return nil, err
 		}
@@ -1096,12 +1147,22 @@ func (h *Handler) labelKeysForMatchers(ctx context.Context, matchers []string, s
 	return all, nil
 }
 
-// labelValuesForMatchers lowers each match[] selector variant, UNION-ALLs
-// their matched-row subqueries into one shared scan, and projects the
-// named label's distinct values over that union in a single CH round-trip
-// (task #71). `__name__` resolves to MetricName; other labels to
-// `Attributes[<name>]`. start/end anchor the matcher lowering's LWR window
-// (zero-time falls back to the lowering default).
+// labelValuesForMatchers lowers each match[] selector variant to a plan
+// that already projects the requested label's VALUE
+// (promql.LowerMetadataLabelValues), UNION-ALLs those single-column
+// subqueries into one shared scan, and dedupes them with an outer
+// `SELECT DISTINCT value` in a single CH round-trip (task #71).
+//
+// The label is known before the plan is built, so resolving it at the
+// leaf is strictly less work than any shape that carries whole rows up:
+// the scan emits one string per row, the dedupe is a hash set over that
+// one column, and no stage in between has to build, rename, or group by a
+// map. The candidate fan-out that used to sit in the combine — one full
+// copy of the matched-row scan per candidate storage spelling — collapses
+// into the leaf expression's candidate chain, so the scan happens once.
+//
+// start/end bound the closed metadata window (zero-time falls back to the
+// lowering default).
 //
 // Bounded-batch-or-fallback: as with labelKeysForMatchers the variants are
 // arm-capped into ⌈N/K⌉ chunks and the rendered-size guard splits any
@@ -1112,10 +1173,15 @@ func (h *Handler) labelValuesForMatchers(ctx context.Context, name string, match
 	if len(matchers) == 0 {
 		return nil, nil
 	}
-	combine := h.labelValueCombine(name)
+	combine := labelValueCombine()
+	lowerCatalog := func(
+		ctx context.Context, expr promparser.Expr, s schema.Metrics, start, end time.Time,
+	) (chplan.Node, error) {
+		return promql.LowerMetadataLabelValues(ctx, expr, s, start, end, name)
+	}
 	var all []string
 	for _, chunk := range chunkMatcherVariants(matchers) {
-		arms, err := h.matcherArms(ctx, chunk, start, end)
+		arms, err := h.matcherArms(ctx, chunk, start, end, lowerCatalog)
 		if err != nil {
 			return nil, err
 		}
@@ -1132,78 +1198,43 @@ func (h *Handler) labelValuesForMatchers(ctx context.Context, name string, match
 	return all, nil
 }
 
-// labelValueCombine returns the per-endpoint combine closure that projects
-// the distinct values of label <name> over a UNION-ALL of matcher-variant
-// arms. The closure shape is the three label-value projections the
-// pre-batch single-matcher path used: `__name__` → MetricName, a
-// single-candidate label → one `Attributes[k]` projection, a
-// multi-candidate label → an inner per-candidate UNION over the shared
-// matched-row scan (so a user-supplied `cerberus_ql` reaches both the
-// underscored and dotted storage forms).
-func (h *Handler) labelValueCombine(name string) func([]chsql.Frag) (string, []any) {
-	if name == model.MetricNameLabel {
-		return func(arms []chsql.Frag) (string, []any) {
-			return chsql.NewQuery().
-				Select(chsql.As(distinctIdent(h.Schema.MetricNameColumn), "value")).
-				From(chsql.Paren(chsql.UnionAll(arms...))).
-				OrderBy(chsql.Col("value"), false).
-				Build()
-		}
-	}
-	attrsCol := h.Schema.AttributesColumn
-	candidates := labelValueCandidates(name)
-	if h.Schema.IsTimeSeries() {
-		candidates = []string{name}
-	}
-	if len(candidates) == 1 {
-		// Single candidate (the typical `job` / `instance` shape): the
-		// value projection runs directly over the combined matched-row
-		// scan.
-		return func(arms []chsql.Frag) (string, []any) {
-			return chsql.NewQuery().
-				Select(chsql.As(distinctMapAtFrag(attrsCol, candidates[0]), "value")).
-				From(chsql.Paren(chsql.UnionAll(arms...))).
-				Where(mapAtNotEmptyFrag(attrsCol, candidates[0])).
-				OrderBy(chsql.Col("value"), false).
-				Build()
-		}
-	}
-	// Multi-candidate fan-out: emit one inner UNION arm per candidate over
-	// the SAME combined matched-row scan so a user-supplied `cerberus_ql`
-	// reaches both the underscored and dotted storage forms. The matched
-	// scan is itself a UNION-ALL of the matcher variants; both fan-outs
-	// stay inside the single combined query.
+// labelValueCombine returns the combine closure that dedupes the
+// single-column value arms promql.LowerMetadataLabelValues produces.
+//
+// It is label-agnostic: which storage key(s) a Prom label resolves to,
+// which dedicated column backs it, and how the resource map folds in are
+// all settled inside the arm, so the combine is one `SELECT DISTINCT
+// value` over the UNION-ALL. The empty-string sentinel CH returns for an
+// absent map key is dropped by the caller's `seen` filter, matching Prom's
+// "an absent label has no value" contract.
+func labelValueCombine() func([]chsql.Frag) (string, []any) {
 	return func(arms []chsql.Frag) (string, []any) {
-		matchedFrom := chsql.Paren(chsql.UnionAll(arms...))
-		parts := make([]chsql.Frag, 0, len(candidates))
-		for _, k := range candidates {
-			arm := chsql.NewQuery().
-				Select(chsql.As(distinctMapAtFrag(attrsCol, k), "value")).
-				From(matchedFrom).
-				Where(mapAtNotEmptyFrag(attrsCol, k))
-			parts = append(parts, arm.Frag())
-		}
 		return chsql.NewQuery().
-			Select(chsql.As(distinctIdent("value"), "")).
-			From(chsql.Paren(chsql.UnionAll(parts...))).
-			OrderBy(chsql.Col("value"), false).
+			Select(chsql.As(distinctIdent(promql.MetadataValueColumn), "")).
+			From(chsql.Paren(chsql.UnionAll(arms...))).
+			OrderBy(chsql.Col(promql.MetadataValueColumn), false).
 			Build()
 	}
 }
 
-// matcherSQL lowers a single /labels or /label/<name>/values matcher to
-// its inner SQL + args. The caller wraps this in whatever projection it
-// needs (DISTINCT mapKeys, DISTINCT Attributes[name], etc.). start/end
-// bound the closed [start,end] metadata window (promql.LowerMetadataRange);
-// a zero bound is omitted. The full-range window — not an instant
-// staleness window at `end` — is what lets these endpoints surface a
-// label/value whose only sample sits early in the requested range.
-func (h *Handler) matcherSQL(ctx context.Context, matcher string, start, end time.Time) (string, []any, error) {
+// catalogMatcherSQL lowers one matcher variant for a catalog endpoint.
+// `lowerCatalog` picks the lowering: nil means the Sample-shaped
+// metadata lowering (/series), otherwise it is one of the single-column
+// catalog lowerings, which resolve the wanted column at the leaf instead
+// of rebuilding and grouping by each row's whole label map.
+func (h *Handler) catalogMatcherSQL(
+	ctx context.Context, matcher string, start, end time.Time,
+	lowerCatalog func(context.Context, promparser.Expr, schema.Metrics, time.Time, time.Time) (chplan.Node, error),
+) (string, []any, error) {
 	expr, err := h.parseExpr(ctx, matcher)
 	if err != nil {
 		return "", nil, &apiError{Kind: ErrBadData, Err: err, Status: http.StatusBadRequest}
 	}
-	plan, err := promql.LowerMetadataRange(ctx, expr, h.Schema, start, end)
+	lower := lowerCatalog
+	if lower == nil {
+		lower = promql.LowerMetadataRange
+	}
+	plan, err := lower(ctx, expr, h.Schema, start, end)
 	if err != nil {
 		return "", nil, &apiError{Kind: ErrBadData, Err: err, Status: http.StatusBadRequest}
 	}
@@ -1221,12 +1252,12 @@ func (h *Handler) matcherSQL(ctx context.Context, matcher string, start, end tim
 // deduplicated list of matcher strings. The flattened list is the
 // candidate set the combined /api/v1/series query UNION-ALLs into a single
 // scan — collapsing the former V×H×matcher round-trip fan-out (task #71).
-func expandSeriesMatchers(parser promparser.Parser, matchers []string, histogramTable string) []string {
+func expandSeriesMatchers(parser promparser.Parser, matchers []string, s schema.Metrics) []string {
 	seen := make(map[string]struct{})
 	out := make([]string, 0, len(matchers))
 	for _, m := range matchers {
 		for _, nameVariant := range expandUnderscoredMetricNameMatcher(parser, m) {
-			for _, variant := range expandBareHistogramMatcher(parser, nameVariant, histogramTable) {
+			for _, variant := range expandBareHistogramMatcher(parser, nameVariant, s) {
 				if _, dup := seen[variant]; dup {
 					continue
 				}
@@ -1238,11 +1269,75 @@ func expandSeriesMatchers(parser promparser.Parser, matchers []string, histogram
 	return out
 }
 
-func (h *Handler) matcherVariants(matchers []string) []string {
+// expandMetadataMatchers is the single matcher fan-out every matched metadata
+// surface (/series, /labels, /label/<name>/values) runs. It layers the
+// name-shape expansions that need no data (dotted-storage candidates ⊃
+// classic-histogram companions, see [expandSeriesMatchers]) with the one that
+// does: a `__name__` matcher that is NOT pinned to an equality — a regex or a
+// negated regex — cannot be resolved against the stored MetricName column,
+// because the histogram-derived names it speaks about exist only as synthetic
+// companions of a stored base name (see regex_name_histogram.go).
+//
+// For those selectors the base names present in the window are enumerated once
+// — [Handler.histogramBaseNames], the same enumeration the `__name__` catalog
+// answers from, so both surfaces agree on which families exist — and each
+// synthetic name the matcher accepts is appended as an equality-pinned variant.
+// Selectors whose name is already pinned skip the enumeration entirely, so the
+// common metric-picker shapes issue no extra query.
+//
+// Only the caller's own matchers are classified, never the expanded variants:
+// the two expansions above fire exclusively on equality-pinned names, so a
+// derived variant is pinned by construction and re-examining it would buy an
+// extra parse per variant for a decision that cannot change.
+//
+// start/end/nowAnchored are the request's bounded metadata window; the
+// enumeration is scanned under exactly the bound the rest of the endpoint uses.
+func (h *Handler) expandMetadataMatchers(
+	ctx context.Context, matchers []string, start, end time.Time, nowAnchored bool,
+) ([]string, error) {
 	if h.Schema.IsTimeSeries() {
-		return append([]string(nil), matchers...)
+		return append([]string(nil), matchers...), nil
 	}
-	return expandSeriesMatchers(h.parser, matchers, h.Schema.HistogramTable)
+	variants := expandSeriesMatchers(h.parser, matchers, h.Schema)
+
+	type unpinned struct {
+		nameMatchers []*labels.Matcher
+		other        []*labels.Matcher
+	}
+	var needResolution []unpinned
+	for _, matcher := range matchers {
+		nameMatchers, other, ok := unpinnedMetricNameMatchers(h.parser, matcher)
+		if !ok {
+			continue
+		}
+		needResolution = append(needResolution, unpinned{nameMatchers: nameMatchers, other: other})
+	}
+	if len(needResolution) == 0 {
+		return variants, nil
+	}
+
+	bases, err := h.histogramBaseNames(ctx, start, end, nowAnchored)
+	if err != nil {
+		return nil, err
+	}
+	if len(bases) == 0 {
+		return variants, nil
+	}
+
+	seen := make(map[string]struct{}, len(variants))
+	for _, v := range variants {
+		seen[v] = struct{}{}
+	}
+	for _, u := range needResolution {
+		for _, variant := range histogramSyntheticVariants(u.nameMatchers, u.other, bases, h.Schema) {
+			if _, dup := seen[variant]; dup {
+				continue
+			}
+			seen[variant] = struct{}{}
+			variants = append(variants, variant)
+		}
+	}
+	return variants, nil
 }
 
 // fetchSeries lowers every matcher variant to a Sample-projecting

@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/sync/semaphore"
 
+	"github.com/tsouza/cerberus/internal/api/format"
 	"github.com/tsouza/cerberus/internal/chclient"
 )
 
@@ -326,6 +327,11 @@ type recordingQuerier struct {
 	breakerCount atomic.Int64 // failures the latch admitted (i.e. would count)
 }
 
+// MaxQueryMemoryBytes satisfies the widened CursorQuerier interface by
+// forwarding to the wrapped fake — recordingQuerier adds concurrency
+// instrumentation, not a distinct memory-cap configuration.
+func (r *recordingQuerier) MaxQueryMemoryBytes() int64 { return r.inner.MaxQueryMemoryBytes() }
+
 func (r *recordingQuerier) QueryCursor(ctx context.Context, sql string, args ...any) (chclient.Cursor, error) {
 	// Rendezvous: block until all K opens have arrived, then release them
 	// together so the failures are genuinely concurrent.
@@ -345,12 +351,12 @@ func (r *recordingQuerier) QueryCursor(ctx context.Context, sql string, args ...
 	return cur, nil
 }
 
-// TestExecute_BreakerDedup_CountsOnce is the regression pin for the docs
-// §"Parallel execution" #6 contract — "the Executor records at MOST ONE
-// breaker failure per logical request". It drives a routed Execute where ALL
-// P_eff shard opens fail CONCURRENTLY with a real (non-Canceled, non-241) CH
-// error and asserts the breaker failure counter advanced by EXACTLY 1, not by
-// P. Run under GOMAXPROCS 1 and 4.
+// TestExecute_BreakerDedup_CountsOnce is the regression pin for the
+// docs/solver.md §"Failure and cancellation contract" rule — "the Executor
+// records at MOST ONE breaker failure per logical request". It drives a
+// routed Execute where ALL P_eff shard opens fail CONCURRENTLY with a real
+// (non-Canceled, non-241) CH error and asserts the breaker failure counter
+// advanced by EXACTLY 1, not by P. Run under GOMAXPROCS 1 and 4.
 func TestExecute_BreakerDedup_CountsOnce(t *testing.T) {
 	shardErr := errors.New("dial tcp 127.0.0.1:9000: connection refused")
 	for _, gomax := range []int{1, 4} {
@@ -597,7 +603,7 @@ func TestExecute_CrossShardSeriesIDBijective(t *testing.T) {
 	idToKey := map[uint32]string{}
 	for cur.Next() {
 		s := cur.Sample()
-		key := canonicalLabelKey(s.Labels)
+		key := format.CanonicalKey(s.Labels)
 		if s.SeriesID == 0 {
 			t.Fatalf("composed cursor handed out SeriesID 0 for labels %v", s.Labels)
 		}
@@ -650,6 +656,10 @@ func TestExecute_SharedSampleBudget(t *testing.T) {
 // budgetQuerier wraps the fake querier and enforces the shared ctx budget on
 // each yielded sample — modelling chclient's rowsCursor budget consult.
 type budgetQuerier struct{ inner *fakeQuerier }
+
+// MaxQueryMemoryBytes satisfies the widened CursorQuerier interface by
+// forwarding to the wrapped fake.
+func (b *budgetQuerier) MaxQueryMemoryBytes() int64 { return b.inner.MaxQueryMemoryBytes() }
 
 func (b *budgetQuerier) QueryCursor(ctx context.Context, sql string, args ...any) (chclient.Cursor, error) {
 	cur, err := b.inner.QueryCursor(ctx, sql, args...)

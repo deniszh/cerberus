@@ -52,9 +52,10 @@ const (
 // ConfigFromEnv (config_env.go) — kept in this package rather than
 // internal/config to avoid an import cycle; this package owns the defaults and
 // the invariants. The defaults are deliberately conservative against the
-// over-routing attack (docs §Routing): Grafana's auto-step makes the dominant
-// production shape rate[5m] @ 15s hit F=20, N>=241, which must NOT route at
-// these thresholds unless the total expansion is spike-class.
+// over-routing attack (docs/solver.md §"Eligibility signals"): Grafana's
+// auto-step makes the dominant production shape rate[5m] @ 15s hit F=20,
+// N>=241, which must NOT route at these thresholds unless the total expansion
+// is spike-class.
 type Config struct {
 	// Mode is "auto" | "single" | "sharded" (CERBERUS_EVAL_ROUTE).
 	Mode string
@@ -86,29 +87,47 @@ type Config struct {
 	// success cannot OOM the shared gateway heap.
 	MaxOutputRows int64
 
-	// MemoryApportion (CERBERUS_SHARD_MEMORY_APPORTION): when true, the
-	// per-shard max_memory_usage is cap/P (256 MiB floor), holding total
-	// exposure at exactly the single-query cap.
-	MemoryApportion bool
+	// RouteMemoEnabled (CERBERUS_SOLVER_ROUTE_MEMO_ENABLED, default false)
+	// wires the failure-driven route memo (internal/routememo,
+	// docs/solver.md §"Failure-driven route memo"): a route-A dispatch that
+	// fails with resource exhaustion is retried once on route B, and the
+	// outcome is remembered so future cost-equivalent traffic can route
+	// directly. Off by default, matching this repo's convention for a new
+	// runtime-behavior-changing feature (CERBERUS_CH_OPT_CORPUS_ENABLED,
+	// CERBERUS_EXPERIMENTAL_TS_GRID_RANGE) — an operator opts in explicitly
+	// rather than picking up new ClickHouse dispatch/resource behavior on a
+	// routine upgrade. cmd/cerberus reads this field to decide whether to
+	// construct a *routememo.Memo and wire it onto engine.Engine.RouteMemo;
+	// this package itself never imports internal/routememo (see
+	// .go-arch-lint.yml — routememo is importable by engine and cmd only).
+	RouteMemoEnabled bool
 
-	// Autotune enables the self-driving threshold loop
-	// (CERBERUS_SOLVER_AUTOTUNE, default true). When true AND Mode == ModeAuto,
-	// a background loop periodically refits MinFanout / MinAnchorPairs from the
-	// router corpus toward the observed route-A OOM floor — only ever lowering
-	// them — and hot-reloads the result into the Planner (Planner.SetThresholds).
-	// Disabled pins the thresholds at their configured values — byte-identical to
-	// a fixed-threshold build. It has no effect outside ModeAuto (single and
-	// sharded carry no cost gate to tune), and stays dormant until the router
-	// corpus CH table is being written (see startAutotune in cmd/).
-	Autotune bool
+	// RouteMemoEntryTTL (CERBERUS_SOLVER_ROUTE_MEMO_ENTRY_TTL) overrides how
+	// long the route memo trusts a recorded verdict before it ages out,
+	// replacing the routememo package's own default (routememo.Memo's
+	// SetEntryTTL). Left at its Go zero value (0) here — the zero value
+	// means "use the routememo package default", not "TTL of zero
+	// duration": cmd/cerberus passes this straight to SetEntryTTL
+	// unconditionally, and routememo's own SetEntryTTL treats a
+	// non-positive input as a no-op, so an unset operator value can never
+	// disable the memo's aging out. This field is the single source of
+	// truth for the override; the routememo package's default constant is
+	// not duplicated here.
+	RouteMemoEntryTTL time.Duration
 
-	// AutotuneInterval is the cadence of the self-driving loop
-	// (CERBERUS_SOLVER_AUTOTUNE_INTERVAL, default 15m). Ignored when Autotune is
-	// false or Mode != ModeAuto.
-	AutotuneInterval time.Duration
+	// RouteMemoReValidationFraction
+	// (CERBERUS_SOLVER_ROUTE_MEMO_REVALIDATION_FRACTION) overrides the
+	// divisor that places the route memo's re-validation midpoint within
+	// RouteMemoEntryTTL, replacing the routememo package's own default
+	// (routememo.Memo's SetReValidationFraction). Left at its Go zero value
+	// (0) here for the same reason as RouteMemoEntryTTL: cmd/cerberus passes
+	// this straight to SetReValidationFraction unconditionally, and
+	// routememo's own SetReValidationFraction no-ops on a non-positive
+	// input.
+	RouteMemoReValidationFraction int
 }
 
-// Default tuning constants (docs §Routing / §"The solver framework").
+// Default tuning constants (docs/solver.md).
 const (
 	defaultMinFanout          = 16
 	defaultMinAnchorPairs     = 4000
@@ -117,8 +136,6 @@ const (
 	defaultParallel           = 3
 	defaultTimeout            = 60 * time.Second
 	defaultMaxOutputRows      = 2_000_000
-	defaultAutotune           = true
-	defaultAutotuneInterval   = 15 * time.Minute
 )
 
 // DefaultConfig returns the conservative library defaults. Mode defaults to
@@ -134,16 +151,15 @@ func DefaultConfig() Config {
 		Parallel:           defaultParallel,
 		Timeout:            defaultTimeout,
 		MaxOutputRows:      defaultMaxOutputRows,
-		MemoryApportion:    false,
-		Autotune:           defaultAutotune,
-		AutotuneInterval:   defaultAutotuneInterval,
+		RouteMemoEnabled:   false,
 	}
 }
 
 // Validate fail-fast checks the solver-internal invariants. The pool / gate /
-// P arithmetic (docs §Parallel #9) lives in chclient + internal/config, which
-// this PR does not wire, so it is intentionally NOT validated here — only the
-// constraints the Planner and Slicer in this package depend on.
+// P arithmetic (docs/solver.md §"Execution and cursor model") lives in
+// chclient + internal/config, outside this package, so it is intentionally
+// NOT validated here — only the constraints the Planner and Slicer in this
+// package depend on.
 //
 // The Mode check applies in every mode (an unknown route knob is a
 // misconfiguration regardless). The numeric invariants apply unconditionally
@@ -173,13 +189,6 @@ func (c Config) Validate() error {
 	}
 	if c.Timeout <= 0 {
 		return fmt.Errorf("solver: Timeout must be > 0, got %s", c.Timeout)
-	}
-	// AutotuneInterval only has to be self-consistent when the loop can run
-	// (Autotune && auto mode); a stale interval on a disabled loop is harmless,
-	// but validating unconditionally keeps the failure at startup, not at the
-	// first tick.
-	if c.Autotune && c.AutotuneInterval <= 0 {
-		return fmt.Errorf("solver: AutotuneInterval must be > 0 when Autotune is set, got %s", c.AutotuneInterval)
 	}
 	return nil
 }

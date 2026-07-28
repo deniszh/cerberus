@@ -22,6 +22,12 @@ Each module:
 wrappers around `node:child_process`, a `lsFiles` `git ls-files -z`
 wrapper, plus `appendStepSummary` / `setOutput` for the runner files.
 
+`lib/shard-coverage.mjs` holds the Playwright spec-partition rules the two
+e2e shard-matrix modules share — `discoverSpecs()` (the tracked spec
+universe, from `PLAYWRIGHT_DIR`) and `collectShardCoverageViolations()`
+(unassigned / double-assigned / phantom / stale-exclude / bad-shard-name).
+One implementation means a new rule guards BOTH lanes at once.
+
 ## Modules
 
 - **`agpl-clean.mjs`** — `ci.yml`, the `agpl-clean` job. The provably-clean-build
@@ -36,16 +42,18 @@ wrapper, plus `appendStepSummary` / `setOutput` for the runner files.
   - Env: `AGPL_CLEAN_PACKAGE` (optional; default `./cmd/cerberus`).
   - Exit: `0` clean; `1` on a violation. ENFORCING (a violation fails CI) and a
     required status check on `main`.
-- **`forbid-skip.mjs`** — `ci.yml`, the five `forbid-skip` discipline scans.
+- **`forbid-skip.mjs`** — `ci.yml`, the `forbid-skip` discipline scans.
   - Env: `CHECK` is one of `t-skip`, `not-implemented`,
-    `soft-assert`, `should-skip`, `escape-hatch`.
+    `soft-assert`, `should-skip`, `escape-hatch`, `feature-discipline`.
   - Exit: `0` clean, `1` on any banned pattern or bad `CHECK`.
 - **`clickhouse-version-sync.mjs`** — `ci.yml`, the `forbid-skip` job's
   ClickHouse version-consistency gate. Reads `versions.yaml` (the single
   source of truth) and asserts the docker-compose quickstart + compatibility
-  image tags, the preflight floor, and the chDB substrate all match it, and
-  that the quickstart is new enough for every optimization it enables (floors
-  derived from `internal/chopt/registry.go`, not duplicated). See
+  image tags, the preflight floor, and the chDB substrate all match it, that
+  the migration lane's Tier-1 stack tracks the quickstart (deployment-surface)
+  tag rather than the chDB substrate, and that the quickstart is new enough for
+  every optimization it enables (floors derived from
+  `internal/chopt/registry.go`, not duplicated). See
   `docs/optimization-rules.md` (Rule 1, step 4).
   - Args: `--self-test` pins the parse / compare / drift-detection logic
     (run as a CI step before the gate); no args runs the gate over the tree.
@@ -226,26 +234,39 @@ wrapper, plus `appendStepSummary` / `setOutput` for the runner files.
     version-gate cannot definitively determine existence (fails closed, with one
     `::error::`).
 - **`release-preflight.mjs`** — `release.yml`, the `preflight` job. The
-  green-check guard for the MAINTENANCE-line release path ONLY (a push to a
-  `release/<major>.<minor>.x` hotfix branch). A push to `main` is implicitly
-  green (branch protection won't merge a red/behind PR), so the main path runs
-  no preflight; a `release/*.x` push has no PR gate, so before the publish jobs
-  run this re-reads the pushed commit's check-runs + legacy statuses via the
-  GitHub API and FAILS the release unless the commit is the branch tip AND every
-  non-self check is settled green (success / skipped / neutral). Because
-  `release.yml` fires on the SAME push as the CI workflows, the driver first
-  WAITS — polling the commit's check-SUITES (`allSuitesSettled`) until every
-  suite except this release run's own (resolved via `GITHUB_RUN_ID` ->
-  `check_suite_id`) is `completed` — THEN runs the one-shot green evaluation.
-  The wait is bounded (`maxWaitMs` ~50 min / `pollIntervalMs` ~30 s); on timeout
-  it ABORTS naming the still-running suites (fail-safe — never publish on an
-  incomplete state). The release
-  run's own jobs (`gate` / `preflight` / `goreleaser` / `chart-release`) are
-  excluded via `RELEASE_SELF_JOBS` (gating on in-flight self-jobs would
-  deadlock). Latest-per-name dedup means a green re-run supersedes an earlier
-  red. The publish jobs guard `needs.preflight.result == 'success' ||
-  == 'skipped'`, so the main path (preflight skipped) stays preflight-free while
-  a failed/cancelled maintenance preflight blocks the publish. It ALSO enforces
+  green-check guard for BOTH release paths, gated on the publish decision rather
+  than on the branch: it runs whenever `app_publish` or `chart_publish` is true,
+  in `mainline` mode on `main` and in `maintenance` mode on a
+  `release/<major>.<minor>.x` push. Before the publish jobs run it reads the
+  pushed commit's check-runs + legacy statuses via the GitHub API and FAILS the
+  release unless every check it gates is settled green (success / skipped /
+  neutral). Branch protection is not sufficient on either path: it can only
+  cover lanes eligible to BE a branch-protection check, and the heavyweight
+  push/schedule-only lanes (`migration-e2e`) are not.
+  **ABSENCE IS A FAILURE.** The gate is not derived from what the API returned —
+  `RELEASE_REQUIRED_CHECKS` is an EXPECTED SET, and a required lane that posted
+  no check-run on the commit is a blocking problem, not a silence. Three
+  degradations are themselves blocking problems: an EMPTY required set (the gate
+  would collapse back into an observational deny-list), a required name also
+  listed in `RELEASE_SELF_JOBS`, and a required name swallowed by a
+  `RELEASE_INFORMATIONAL_CHECKS` prefix. Because `release.yml` fires on the SAME
+  push as the CI workflows, the driver first WAITS — polling the commit's
+  check-SUITES (`allSuitesSettled`) until every suite except this release run's
+  own (resolved via `GITHUB_RUN_ID` -> `check_suite_id`) is `completed`, AND
+  polling `requiredChecksPending` until every required lane is present and
+  completed, so a lane that never starts times out loudly instead of reading as
+  settled. The wait is bounded (`releaseWaitMinutes` / `pollIntervalMs` ~30 s);
+  on timeout it ABORTS naming the missing lanes and the still-running suites
+  (fail-safe — never publish on an incomplete state). The release run's own jobs
+  (`gate` / `preflight` / `goreleaser` / `release-artifact-migration` /
+  `publish` / `brew-smoke` / `chart-release`) are excluded via
+  `RELEASE_SELF_JOBS`, along with their reusable-workflow children (`<self-job>
+  / <child>`, split on `REUSABLE_JOB_SEPARATOR`) — gating on in-flight self-jobs
+  would deadlock. Latest-per-name dedup means a green re-run supersedes an
+  earlier red. The branch-tip rule is `maintenance`-only: `main` legitimately
+  moves while a release waits on CI. The publish jobs guard
+  `needs.preflight.result == 'success'` with no `|| skipped` disjunction, since
+  the preflight now fires on every publishing run. It ALSO enforces
   the **release support-window / EOL policy** (`SUPPORTED_MINOR_LINES = 3`): the
   pushed line must be within the latest 3 minor lines (current + the two prior);
   a push to a line 3+ minors behind the current minor (derived from the stable
@@ -265,26 +286,73 @@ wrapper, plus `appendStepSummary` / `setOutput` for the runner files.
   exported `MAINTENANCE_BRANCH_RE` + `currentMinor(tags)` +
   `supportWindowProblem({branch, tags, windowSize})` +
   `retireLineForPublish({version, tags, windowSize})` + `evaluate({branchHead,
-  pushedSha, checkRuns, statuses, selfJobs, branchLabel, tags})` (no network, no
-  `process.exit`) + a `--self-test`.
+  pushedSha, checkRuns, statuses, selfJobs, branchLabel, tags, informational,
+  required, mode})` + `requiredChecksPending(checkRuns, required)` (no network,
+  no `process.exit`) + a `--self-test`. `release-preflight.test.mjs` is the
+  `node --test` sibling wired into the required `lint` lane — `release.yml` has
+  no `pull_request:` trigger, so without it every edit to the gate would be
+  unverified until a release is cut. Its headline case is an absent required
+  lane blocking the publish, paired with the negative control that the same
+  world is green once the name leaves `required`.
   - Env (preflight, default command): `GITHUB_TOKEN` (checks:read +
     statuses:read + contents:read), `GITHUB_REPOSITORY`, `GITHUB_SHA` (pushed
-    commit), `GITHUB_REF_NAME` (must be `release/<major>.<minor>.x`),
-    `GITHUB_API_URL` (default `https://api.github.com`), `RELEASE_SELF_JOBS`
-    (comma-separated self-job names to exclude).
+    commit), `GITHUB_REF_NAME` (`main` -> `mainline` mode,
+    `release/<major>.<minor>.x` -> `maintenance` mode), `GITHUB_API_URL`
+    (default `https://api.github.com`), `RELEASE_SELF_JOBS` (comma-separated
+    self-job names to exclude), `RELEASE_REQUIRED_CHECKS` (comma-separated
+    EXPECTED set — every name must have posted a green check-run; empty is a
+    hard failure), `RELEASE_INFORMATIONAL_CHECKS` (comma-separated name
+    PREFIXES to observe but not gate on).
   - Env (`eol-retire-line` command): `GITHUB_TOKEN` (contents:write — the
     workflow passes `RELEASE_PAT || github.token`), `GITHUB_REPOSITORY`,
     `RELEASE_APP_VERSION` (the just-published `X.Y.Z`), `GITHUB_API_URL`.
   - Args: argv `--self-test` runs the assertion suite; `eol-retire-line` runs
-    the active-EOL retirement; no command runs the maintenance preflight gate.
-  - Exit (preflight): `0` when the line is in-window, the commit is the branch
-    tip, and all gated checks are green (or a green self-test); `1` on an
-    end-of-life line, any red/running gated check, a non-tip / unresolved
-    commit, a non-maintenance `GITHUB_REF_NAME` (a wiring error), or a missing
-    required env var.
+    the active-EOL retirement; no command runs the preflight gate.
+  - Exit (preflight): `0` when every required lane ran green and all other gated
+    checks are green (plus, in `maintenance` mode, the line is in-window and the
+    commit is the branch tip) — or a green self-test; `1` on a required lane
+    that never ran, an empty / self-colliding / informational-swallowed required
+    set, any red/running gated check, an end-of-life line, a non-tip /
+    unresolved commit, or a missing required env var.
   - Exit (`eol-retire-line`): `0` always (fail-open — a retirement failure must
     never fail an already-published release); `1` only on a gross wiring error
     (missing repo/token) before any publish-affecting work.
+- **`brew-smoke.mjs`** — `release.yml`, the `brew-smoke` job (post-`publish`),
+  and `brew-verify.yml`, which re-runs the identical assertions on demand or
+  weekly against an ALREADY-published version (the release-run job cannot be
+  replayed with a fix, since `rerun-failed-jobs` restores the workflow as it
+  was at the release commit). Both jobs run on `macos-latest` — the Ubuntu
+  runner image ships no Homebrew, so `brew` is a bare ENOENT there.
+  Proves the Homebrew tap actually serves the version that just shipped. Reads
+  `Formula/cerberus.rb` from `tsouza/homebrew-tap` through the API FIRST: that
+  is the anti-vacuous check, because a deleted `brews:` block or an expired
+  `HOMEBREW_TAP_GITHUB_TOKEN` leaves a STALE formula that a warm `brew install`
+  would install happily. Then it branches EXPLICITLY on the release kind rather
+  than skipping: a stable `X.Y.Z` requires the formula to declare exactly that
+  version, then installs it and asserts the binary lands under `brew --prefix`,
+  that `cerberus --version` EQUALS the bare release version (string equality, so
+  an off-by-`v` or a stale ldflag cannot pass a substring test), and that two
+  OFFLINE payload verbs work — `migrate schema` (emits `CREATE` DDL) and
+  `config-docs -check` against `REPO_ROOT`'s `docs/configuration.md`. A
+  prerelease takes the negative branch: `.goreleaser.yml` sets
+  `skip_upload: auto`, so an `rc.*` must NOT have written a formula, and a
+  formula declaring the prerelease version is a reported regression. `migrate
+  gate` / `migrate verify` are deliberately unused — they exit non-zero on a
+  legitimate no-go, so they cannot distinguish a broken binary from a correct
+  verdict. Pure exports `isStableRelease(version)`, `formulaVersion(rbSource)`
+  (declaration, then archive-name fallback, then THROWS — an unparseable formula
+  never degrades into a pass) and `verdict({version, formulaSource})`, covered
+  by `brew-smoke.test.mjs` on the required `lint` lane and as the job's own
+  first step.
+  - Env: `RELEASE_VERSION` (the BARE `X.Y.Z[-rc.N]`, i.e.
+    `needs.gate.outputs.app_version`, never the `v`-prefixed tag),
+    `GITHUB_TOKEN` (contents:read on the tap), `GITHUB_API_URL` (default
+    `https://api.github.com`), `REPO_ROOT` (checkout root, for the
+    `config-docs -check` payload).
+  - Exit: `0` when the formula state matches the release kind and (stable only)
+    the installed binary passes every assertion; `1` on a stale / missing /
+    unparseable formula, a prerelease formula that should not exist, a failed
+    install, a version mismatch, or a failing payload verb.
 - **`chart-kubeconform.mjs`** — `chart-ci.yml`, the `Render + kubeconform`
   step. Renders the chart for the default values and every `ci/*-values.yaml`
   fixture, schema-validates each manifest set with `kubeconform -strict`, and
@@ -331,9 +399,11 @@ wrapper, plus `appendStepSummary` / `setOutput` for the runner files.
 - **`chaos-run.mjs`** — `e2e.yml`, the `chaos` job (live-stack
   chaos-engineering lane, Layer 12). Fault-injects against the running
   k3d e2e stack (kubectl pod-kill / NetworkPolicy partition / slow-query
-  timeout / concurrency burst) and asserts the gateway's resilience
-  contracts (circuit breaker, per-query wall-clock timeout, admission
-  control, replica resilience) hold under real faults. Phase-1 scenarios
+  timeout / concurrency burst / a memory-cap-crossing query_range) and
+  asserts the gateway's resilience contracts (circuit breaker, per-query
+  wall-clock timeout, admission control, replica resilience,
+  failure-driven route-memo A->B activation) hold under real faults.
+  Phase-1 scenarios
   run sequentially with heal-between-each; metric corroboration is read
   back through cerberus's own Prom head (settle poll). After a
   CH-destructive scenario (which recreates CH empty on ephemeral storage),
@@ -421,6 +491,114 @@ wrapper, plus `appendStepSummary` / `setOutput` for the runner files.
   - Exit: `0` clean / matrix emitted, `1` on any coverage violation or bad
     `MODE`.
 
+- **`migration-e2e.mjs`** — `ci.yml`'s `lint` job (`MODE=verify`) and
+  `migration-e2e.yml` (all four modes). The Layer-14 migration lane's
+  coverage ratchet, tier-matrix emitter, scenario runner and lane roll-up.
+  `TIER_JOBS` is the single table of which tiers `migration-e2e.yml` has a job
+  for, each tier's ceiling, and whether that job is matrix-driven — tier0 is
+  one generic runner fanned out by `strategy.matrix`; tier1 is a fixed stanza
+  that raises a compose stack around the suite, so it is runnable but stays
+  out of the emitted matrix (a tier1 matrix entry would run the tier-1 suite
+  on a bare runner with no stack behind it). `MODE=rollup` folds the tier
+  results: every tier `emit` selected must report `success` — `cancelled` and
+  `skipped` included, which is exactly what a `contains(needs.*.result,
+  'failure')` fold would wave through — and a tier that ran without being
+  selected is reported too, since the job gate and the roll-up read the same
+  `tiers` output and must not disagree. It consumes the
+  JSON that `test/e2e/migration/cmd/scenarios` projects out of the Gherkin
+  feature files — it never parses Gherkin itself, so exactly one Gherkin
+  parser exists in the tree — and holds that scenario set to anchors derived
+  LIVE from `docs/migration-testing.md`: the 26-story table in section 4, the
+  Tier(s) column in section 6, and the archetype table in section 7 (which is
+  cross-checked against the directories under `test/e2e/migration/archetypes`).
+  Fifteen collect-all violation classes cover a stale/duplicate/missing story
+  tag, a tier tag contradicting the doc, an unrecognised tag (the route by
+  which `@wip` / `@skip` reach the ratchet), an unknown archetype, a Scenario
+  with no `Then` (it asserts nothing), and a number or an operator in step
+  text (an inline epsilon is a per-case allow-list; the arithmetic lives in
+  Go). `test/e2e/migration/coverage-baseline.json` pins the aggregate
+  scenario floor — raise-only, and growing coverage without raising it fails
+  too, so the ratchet tightens instead of ossifying. It is NOT an allow-list:
+  it names no story, and every structural class applies unconditionally to
+  every scenario that exists. `migration-e2e.test.mjs` is the `node --test`
+  guard (run on the required `lint` lane) that pins the doc parsers against
+  the live doc and proves each detector fires.
+  `MODE=attest` is the execution gate: `verify` walks feature FILES, so a
+  scenario that never ran counts exactly the same as one that passed — the
+  shape that let a branch report "30/30 across 26/26 stories; 0 violations"
+  while its Tier-2 scenarios had been skipped by a `needs:` cascade.
+  `MODE=run` therefore owns the path each tier's godog suite writes a
+  cucumber-JSON run report to (via `test/e2e/migration/lib.SuiteFormat`, so a
+  new tier is attestable by construction), each tier job uploads it, and the
+  `migration-aggregate` job downloads them all and holds every counted
+  scenario to *appeared in a report, every step passed*. It attests only the
+  tiers `emit` SELECTED — the same `tiers` output the roll-up reads — so a
+  narrowed dispatch is not failed by the tiers it deliberately skipped.
+  `verify`'s notice reports enumerated and attested coverage as two different
+  numbers. `test/e2e/migration/pass-assertions.pin.json` hashes every
+  section-6 PASS cell: it does not forbid narrowing a PASS assertion, it
+  forbids narrowing one *silently*, by making the re-pin a reviewed line in
+  the same diff (there is deliberately no regeneration mode).
+  - Env: `MODE` (`verify` | `emit` | `run` | `attest` | `rollup`; also
+    `argv[2]`; default `verify`), `SCENARIOS_JSON` (default
+    `build/migration-scenarios.json`), `STORIES_DOC` (default
+    `docs/migration-testing.md`), `ARCHETYPE_ROOT` (default
+    `test/e2e/migration/archetypes`), `FEATURE_ROOT` (default
+    `test/e2e/migration/features`), `COVERAGE_BASELINE` (default
+    `test/e2e/migration/coverage-baseline.json`), `PASS_ASSERTION_PIN`
+    (default `test/e2e/migration/pass-assertions.pin.json`), `REPORT_DIR`
+    (run/attest/verify's notice; default `build/migration-reports`), `TIER`
+    (emit/run: `all` | `tier0` | `tier1` | `tier2`; default `all`), `STORY`
+    (run/attest: a single MIG id), `CERBERUS_BIN` (run: a prebuilt binary,
+    passed through to the suite), `GITHUB_OUTPUT` (emit: the runner file the
+    `matrix` output is written to), `EXPECTED_TIERS` (rollup/attest: `emit`'s
+    `tiers` output, verbatim), `SETUP_RESULT` / `RESULT_TIER0..2` (rollup).
+    `MIGRATION_REPORT` is an OUTPUT, not an input: `MODE=run` exports it to
+    the `go test` child as the absolute report path.
+  - Exit: `0` clean, `1` on any coverage violation, an unattested scenario, a
+    PASS-cell pin mismatch, an unknown `MODE`, a missing/malformed input, a
+    requested tier the workflow has no job for, or a failed suite run.
+
+- **`migration-artifact.mjs`** — `migration-e2e.yml`, the first step of every
+  tier job (`migration-tier0` / `migration-tier1` / `migration-tier2`). The
+  single decision point for *which cerberus the lane proves*, and the reason the
+  lane can be pointed at a released artifact at all. Two inputs travel together
+  and are the whole contract: supply both `cerberus_image` + `expect_version`
+  (`release.yml` calls the lane this way, naming the image goreleaser just
+  built) and the module pulls that image, `docker cp`s
+  `/usr/local/bin/cerberus` out of it, and exports it as `CERBERUS_BIN`;
+  supply neither (every PR / dispatch / push run) and it `go build`s the CLI
+  from the tree instead. Supplying exactly one is an error, not a default — a
+  half pair would run a source build under an artifact-shaped job name, which
+  is the exact hollow green the module exists to prevent. The CLI is extracted
+  FROM the image rather than from a release tarball so the binary the scenarios
+  exec and the server the stack runs are the same bytes. Whichever binary it
+  produced is then held to its expected version: the module runs `--version`,
+  requires exit 0 and exactly one non-empty line, and string-compares it — a
+  build that is not the build this run claims to drive fails here, before a
+  single scenario runs, instead of passing thirty of them against the wrong
+  artifact. The two paths carry different stamps by construction (`dev` for a
+  bare `go build`, `e2e` for `Dockerfile.local`, `<version>` for a goreleaser
+  build), which is what makes the probe a real discriminator; the same
+  constants live in `test/e2e/migration/lib/provenance.go` for the Go side, and
+  `test/regression/migration_tier1_test.go` holds every copy equal. The
+  exported `CERBERUS_IMAGE` is what the tier-1/tier-2 compose stacks
+  interpolate (`image: ${CERBERUS_IMAGE:-cerberus:migration-tier1}`,
+  `pull_policy: never`), and `CERBERUS_EXPECT_VERSION` is exported only on the
+  image path — on the source path the CLI and the compose image are two
+  different builds, so each is held to its own stamp rather than to a shared
+  one. `migration-artifact.test.mjs` is a `node --test` guard on the required
+  `lint` lane covering the plan resolver, including the mutation control that a
+  half pair never yields a plan in either direction.
+  - Env: `CERBERUS_IMAGE_INPUT` / `CERBERUS_EXPECT_VERSION_INPUT` (the two
+    workflow inputs; both empty = build from source, both set = test that
+    image, exactly one set = error), `BUILD_DIR` (default `build`),
+    `GITHUB_ENV` (the runner file `CERBERUS_BIN` / `CERBERUS_IMAGE` /
+    `CERBERUS_EXPECT_VERSION` are appended to).
+  - Exit: `0` once a binary exists and its `--version` matches, `1` on a half
+    pair, a failed build / pull / extract, a `--version` that errors, prints
+    nothing, prints more than one line, or prints the wrong stamp.
+
 - **`dashboard-matrix.mjs`** — `e2e.yml`, the `dashboard-setup` job. The k3d
   twin of `compose-smoke-matrix.mjs`: single source of truth for how the
   `dashboard` (k3d) lane fans its Playwright spec set across a MODEST matrix
@@ -441,11 +619,14 @@ wrapper, plus `appendStepSummary` / `setOutput` for the runner files.
   `timeoutMinutes`: the crawl shard gets a hard 30-min cap
   (`CRAWL_SHARD_TIMEOUT_MIN`; fail fast, release the k3d concurrency slot), the
   smoke shards keep their 75-min cluster-lifetime bound (`SMOKE_SHARD_TIMEOUT_MIN`).
-  The whole `dashboard` lane is informational (never a PR gate), so the crawl
-  shard never gates a release PR's merge-when-green either.
+  The `dashboard` aggregator is a branch-protection required check; the crawl
+  shard runs only on schedule, dispatch, and release/* PRs, so it never gates
+  an ordinary PR's merge-when-green.
   - Env: `MODE` (`verify` | `emit`; also `argv[2]`; default `verify`),
     `PLAYWRIGHT_DIR` (default `test/e2e/playwright`), `INCLUDE_CRAWL` (emit:
-    `"true"` adds the crawl shard — schedule/dispatch only), `GITHUB_OUTPUT`
+    `"true"` adds the crawl shard — schedule, dispatch, and release/* PRs),
+    `INCLUDE_SPLIT` (emit: `"true"` fans the smoke shards over monolith AND
+    split mode — same event set as `INCLUDE_CRAWL`), `GITHUB_OUTPUT`
     (emit: the runner file the
     `{include:[{name,specs,crawlStack,runGoE2E,timeoutMinutes}]}` matrix JSON is
     written to).

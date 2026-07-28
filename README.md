@@ -146,7 +146,9 @@ populates in ~30s; `docker compose down -v` wipes the volume.
 
 ### From a published release
 
-Cerberus is one stateless binary configured via environment variables.
+Cerberus is one stateless binary, configured from a `cerberus.yaml` or from
+`CERBERUS_*` environment variables — the same settings either way (see
+[`docs/configuration.md`](docs/configuration.md)).
 Pin an explicit tag — `:latest` only moves with stable releases:
 
 ```sh
@@ -163,8 +165,16 @@ ships a [SLSA build provenance](https://slsa.dev) attestation:
 gh attestation verify cerberus_*_linux_amd64.tar.gz --owner tsouza --repo cerberus
 ```
 
-Cerberus is configured **entirely** through `CERBERUS_*` environment
-variables — see the full [configuration reference](docs/configuration.md).
+The same binary is a Homebrew formula (macOS and Linuxbrew), which is the
+quickest way to get the `cerberus migrate` CLI onto the machine holding your
+rules and dashboards — see [migrating to cerberus](docs/migration.md#step-1-install-the-binary):
+
+```sh
+brew install tsouza/tap/cerberus
+```
+
+Only stable releases publish a formula, so `brew` never hands you a prerelease.
+
 The surrounding runtime contract (lifecycle, scaling, the solver and
 experimental knobs in context) lives in
 [`docs/operations.md`](docs/operations.md).
@@ -197,11 +207,12 @@ swap**. But you only earn that swap after _proving_, query by query, that
 cerberus returns the same numbers on your own data.
 
 The release `cerberus` binary ships a `migrate` subcommand for exactly that. It **harvests** your
-real PromQL from rule files and exported dashboards, **previews** the ClickHouse
-SQL and schema offline, then **replays the corpus against both Prometheus and
-cerberus and diffs the results** — and folds every artifact into one go/no-go
-**gate** that refuses the cutover while a single query still diverges. Nothing
-is allow-listed; the gate earns the flip.
+real PromQL, LogQL, and TraceQL from rule files and exported dashboards, **previews** the ClickHouse
+SQL and schema offline, then **replays every metric query against its head's
+reference backend — Prometheus, Loki, Tempo — and against cerberus, and diffs the
+results** — and folds every artifact into one go/no-go **gate** that refuses the
+cutover while a single query still diverges. Nothing is allow-listed; the gate
+earns the flip.
 
 **→ Follow the step-by-step operator playbook in
 [`docs/migration.md`](docs/migration.md).**
@@ -219,7 +230,7 @@ was written in.
 
 **ClickHouse.** 24.8 is the lowest version cerberus's emitted SQL is
 correct on; a query that runs on 24.8 runs on every newer server too. The
-differential compatibility harnesses execute on ClickHouse 25.8, so the
+differential compatibility harnesses execute on ClickHouse 26.5, so the
 validated SQL is exercised forward of the floor as well. On modern
 ClickHouse, the optimization auto-picker
 (`CERBERUS_CH_OPTIMIZATIONS=auto`, the default) probes the server version
@@ -279,16 +290,28 @@ just compat-all          # or compat-promql / compat-logql / compat-traceql
 ```
 
 **What the required checks enforce.** The three `compatibility/<head>`
-checks run on every PR and **fail on infrastructure breakage** (stack
-won't boot, seed fails, report unparseable). Per-case **parity drift is
-report-only** by design ([#503](https://github.com/tsouza/cerberus/pull/503)):
-it is recorded in `report.json` and rendered into the live `compat-score.json`
-badge, but does not turn the required check red. The one lane that
-_hard-fails on any parity diff_ is `compatibility/prometheus-forced-route`
-(`FAIL_ON_DIFF=1`, proving the sharded solver route is byte-identical to
-reference Prometheus over the whole corpus) — that lane is informational,
-not a required check. The honest reading: the badges are a continuously
-re-measured conformance score, not a merge gate on numeric correctness.
+checks run on every PR in two layers. The harness itself is _scored_
+([#503](https://github.com/tsouza/cerberus/pull/503)): it accumulates
+per-case results into `report.json` / `compat-score.json` and exits 0
+even when a case diverges, so the harness step alone reddens the job
+only on infrastructure breakage (stack won't boot, seed fails, report
+unparseable). The gate is the step after it —
+[`compat-ratchet.mjs`](.github/scripts/compat-ratchet.mjs) compares the
+run's score against the committed floor in
+[`compatibility/parity-baseline.json`](compatibility/parity-baseline.json)
+and **fails the required job on any drop**. Both `passed` and `total`
+are floored, so a regression cannot hide by shrinking the corpus.
+Raising a floor is a deliberate same-PR edit to the baseline file.
+
+`compatibility/prometheus-forced-route` is stricter still: it runs with
+`FAIL_ON_DIFF=1` and hard-fails on _any_ per-case diff, which is what
+proves the sharded solver route is byte-identical to reference
+Prometheus over the whole corpus.
+
+So the three head badges are both: a continuously re-measured
+conformance score, and — through the ratchet floor — a merge gate.
+[`docs/compatibility.md`](docs/compatibility.md#parity-regression-ratchet-the-gate)
+is the canonical reference.
 
 **No allow-lists** — every diff against the reference is a real bug to
 fix at the source, not an exception to suppress. The full playbook
@@ -298,7 +321,7 @@ fix at the source, not an exception to suppress. The full playbook
 
 ## Testing
 
-Cerberus is tested at 13 layers, from parser and plan checks through
+Cerberus is tested at 14 layers, from parser and plan checks through
 emitted-SQL goldens and query roundtrips on real ClickHouse, the
 differential harnesses above, end-to-end Grafana flows, chaos and
 leak detectors, performance guards, and an oracle-based property
@@ -313,6 +336,7 @@ map, the CI-gate inventory, and the gremlins rollout.
 | ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
 | [`docs/engine.md`](docs/engine.md)                                       | The shared query pipeline, the `Lang` contract, and the per-stage breakdown.                                                  |
 | [`docs/migration.md`](docs/migration.md)                                 | The operator playbook for moving off Prometheus: assess your queries, verify parity against both backends, then flip over.    |
+| [`docs/migration-reference.md`](docs/migration-reference.md)             | The contract behind that playbook: every `migrate` flag, what each comparator calls equal, and what each gate blocks on.      |
 | [`docs/coverage.md`](docs/coverage.md)                                   | Per-function / per-construct support status across PromQL / LogQL / TraceQL.                                                  |
 | [`docs/configuration.md`](docs/configuration.md)                         | The full `CERBERUS_*` environment-variable reference, grouped by area, with types and defaults.                               |
 | [`docs/operations.md`](docs/operations.md)                               | Runtime contract: lifecycle, scaling, the solver and experimental knobs in context.                                           |
@@ -324,7 +348,7 @@ map, the CI-gate inventory, and the gremlins rollout.
 | [`docs/native-clickhouse.md`](docs/native-clickhouse.md)                 | What native ClickHouse capability cerberus uses today, and why we don't upstream aggregates (the upstream positioning).       |
 | [`docs/benchmarks.md`](docs/benchmarks.md)                               | Benchmark methodology and the recorded numbers (regenerable).                                                                 |
 | [`docs/compatibility.md`](docs/compatibility.md)                         | The differential-harness playbook for all three heads.                                                                        |
-| [`docs/test-strategy.md`](docs/test-strategy.md)                         | The 13-layer test map and CI-gate inventory.                                                                                  |
+| [`docs/test-strategy.md`](docs/test-strategy.md)                         | The 14-layer test map and CI-gate inventory.                                                                                  |
 | [`docs/observability.md`](docs/observability.md)                         | Self-observability across logs / metrics / traces (OTLP export).                                                              |
 | [`docs/health.md`](docs/health.md)                                       | `/readyz` / `/healthz` probe semantics.                                                                                       |
 | [`docs/upstream-forks.md`](docs/upstream-forks.md)                       | The `tsouza/*` parser-fork + Dependabot-watch flow.                                                                           |

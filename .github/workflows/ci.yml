@@ -126,6 +126,22 @@ jobs:
         run: go test ./...
         working-directory: test/oracle
 
+      # goreleaser's `before` hook runs `go mod tidy` on every release, so a
+      # go.mod that isn't tidy means the release mutates the tree it is cutting
+      # from. That is how `spf13/pflag` sat marked `// indirect` while
+      # cmd/cerberus imported it directly. Both modules, since the nested
+      # oracle module drifts the same way and `just test` never reaches it.
+      - name: go.mod is tidy
+        run: |
+          for mod in . test/oracle; do
+            (cd "$mod" && go mod tidy)
+          done
+          if ! git diff --quiet -- '**/go.mod' '**/go.sum' go.mod go.sum; then
+            echo "::error::go mod tidy changed go.mod/go.sum — commit the result:"
+            git --no-pager diff -- '**/go.mod' '**/go.sum' go.mod go.sum
+            exit 1
+          fi
+
   # `lint` consolidates ALL linting in one job:
   #   - Go (golangci-lint v2 = formatters + linters from .golangci.yml)
   #   - Commit messages (commitlint, PR-only)
@@ -150,6 +166,14 @@ jobs:
           version: v2.12.2
           # Honours .golangci.yml; runs across the whole module.
           args: ./...
+
+      # The Tier-0 migration runner is `migration`-tagged, so neither the
+      # test job nor golangci-lint (which sets no build-tags) compiles it —
+      # a type error there would surface only on the scheduled migration
+      # lane. `go vet` with the tag type-checks the runner plus its step
+      # library on every PR: seconds, no Docker, no binary build.
+      - name: vet the migration harness (tagged runner)
+        run: go vet -tags=migration ./test/e2e/migration/...
 
       # go-arch-lint enforces the cerberus layering (parse → lower →
       # optimize → emit → execute) declared in .go-arch-lint.yml.
@@ -260,6 +284,66 @@ jobs:
 
       - name: doc-to-code reference check
         run: node .github/scripts/doc-refs.mjs
+
+      # Layer-14 story <-> scenario coverage ratchet. The 26 migration
+      # user-stories in docs/migration-testing.md section 4 are the
+      # durable anchor; every one of them is executed by a tagged Gherkin
+      # Scenario under test/e2e/migration/features. The ratchet also
+      # enforces the scenario-language rules the Gherkin AST is needed
+      # for — a Scenario with no `Then` asserts nothing, and a number or
+      # an operator in step text means an epsilon or a relation escaped
+      # from Go into feature prose.
+      #
+      # It lives here rather than on migration-e2e.yml because the anchor
+      # is a markdown table: e2e.yml's `gate` job is skipped on docs-only
+      # PRs, and the migration lane has no `pull_request:` trigger at
+      # all, so a PR deleting a story row would sail past both. MODE=verify
+      # is pure file walking — seconds — so the drift is a blocking PR
+      # failure rather than a nightly surprise.
+      #
+      # The unit guard runs first: it proves each detector still FIRES,
+      # so the ratchet cannot rot into a no-op that reports zero
+      # violations forever and looks exactly like a healthy one.
+      - name: migration coverage-ratchet self-test (detector guard)
+        run: node --test .github/scripts/migration-e2e.test.mjs
+
+      - name: enumerate migration scenarios
+        run: |
+          mkdir -p build
+          go run ./test/e2e/migration/cmd/scenarios --out build/migration-scenarios.json
+
+      - name: migration story/scenario coverage ratchet
+        run: node .github/scripts/migration-e2e.mjs
+        env:
+          MODE: verify
+          SCENARIOS_JSON: build/migration-scenarios.json
+
+      # The release gate's own guards. release.yml has NO `pull_request:`
+      # trigger, so `release-preflight.mjs --self-test` and the brew smoke only
+      # ever execute while a release is being cut — the one moment a regression
+      # in them is most expensive. These two suites are pure (no network, no
+      # brew, no GitHub API), so they run here, on every PR, where a break is
+      # cheap.
+      #
+      # The preflight suite's headline case is that a REQUIRED lane which posted
+      # no check-run blocks the publish, with the negative control that the same
+      # world is green once the name leaves the required set — the gate used to
+      # be observation-derived, so "lane X now gates the release" was satisfiable
+      # by changing nothing.
+      - name: release-preflight self-test (required-set guard)
+        run: node --test .github/scripts/release-preflight.test.mjs
+
+      - name: brew-smoke self-test (formula-freshness guard)
+        run: node --test .github/scripts/brew-smoke.test.mjs
+
+      # The migration lane's artifact resolver, here for the same reason:
+      # migration-e2e.yml has no `pull_request:` trigger either, so this is the
+      # only place a loosening of `resolvePlan` — accepting a half-supplied
+      # (cerberus_image, expect_version) pair and quietly building from source
+      # under an artifact-shaped job name — is caught before a release run
+      # depends on it.
+      - name: migration-artifact self-test (build-once seam guard)
+        run: node --test .github/scripts/migration-artifact.test.mjs
 
   # `forbid-skip` is the GA test-discipline gate. The maintainer's
   # NON-NEGOTIABLE rule is "no t.Skip in test files — fix the bug, do
@@ -377,6 +461,20 @@ jobs:
         run: node .github/scripts/forbid-skip.mjs
         env:
           CHECK: escape-hatch
+      # Gherkin-scenario discipline for the Layer-14 migration lane. A
+      # Cucumber runner carries two suppression routes Go's testing
+      # package does not: a `@wip`-style tag that filters a Scenario out
+      # of the run, and a step reported as *pending* instead of failed.
+      # godog's `--strict` closes the second at runtime, but the
+      # migration lane has no `pull_request:` trigger — so without this
+      # step a `@skip` tag would merge and only surface on the next
+      # scheduled run. The scan also covers the godog skip routes in the
+      # harness's NON-test .go step definitions, which the `t-skip` scan
+      # over `*_test.go` structurally cannot see.
+      - name: Reject scenario-suppressing tags and godog skip routes
+        run: node .github/scripts/forbid-skip.mjs
+        env:
+          CHECK: feature-discipline
       # ClickHouse version-consistency gate. versions.yaml is the single
       # source of truth for the ClickHouse versions the deployment surface
       # depends on (min floor, quickstart image, chDB substrate); this check
@@ -429,23 +527,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Fetching the checker is this lane's only network dependency, and it is
+      # retried - see the action for why that matters.
+      - uses: ./.github/actions/setup-lychee
+
       # OFFLINE link + fragment check. `--root-dir` anchors absolute-style
       # `/foo` links at the repo root; `--include-fragments` turns on the
-      # in-document `#anchor` existence check. `fail: true` makes a broken
-      # link/anchor fail the job. No `GITHUB_TOKEN` and no network: this lane
-      # is deterministic by construction.
+      # in-document `#anchor` existence check. lychee exits non-zero on a
+      # broken link/anchor, which fails the step. No `GITHUB_TOKEN` and no
+      # network: the check itself is deterministic by construction.
       - name: lychee (offline internal links + anchors)
-        uses: lycheeverse/lychee-action@v2
-        with:
-          fail: true
-          args: >-
-            --offline
-            --include-fragments
-            --root-dir "$GITHUB_WORKSPACE"
-            --exclude-path compatibility/prometheus/upstream
-            --exclude-path compatibility/tempo/upstream
-            --exclude-path compatibility/loki/upstream
-            --exclude-path node_modules
+        run: |
+          lychee \
+            --offline \
+            --include-fragments \
+            --root-dir "$GITHUB_WORKSPACE" \
+            --exclude-path compatibility/prometheus/upstream \
+            --exclude-path compatibility/tempo/upstream \
+            --exclude-path compatibility/loki/upstream \
+            --exclude-path node_modules \
             "**/*.md"
 
   # `agpl-clean` is the provably-clean-build licence gate. Cerberus ships

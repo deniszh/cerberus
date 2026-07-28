@@ -324,7 +324,10 @@ func lowerMatrixSelector(ms *parser.MatrixSelector, s schema.Metrics, ctx lowerC
 //     `Value`. pred passes through to the downstream wrapper.
 //
 // Both companion paths set attributesPreMerged=true because their
-// canonical-quadruple output drops the raw ResourceAttributes column.
+// canonical-quadruple output drops the raw ResourceAttributes and
+// dedicated (ServiceName) columns — so the merge AND the dedicated-column
+// overlay must both be folded in per-arm (they are, via
+// [selectorLabelProjections]) rather than stacked above the union.
 func lowerHistogramSelectorInput(
 	scan *chplan.Scan,
 	pred chplan.Expr,
@@ -332,6 +335,7 @@ func lowerHistogramSelectorInput(
 	bucketLeMatchers []*labels.Matcher,
 	companionValueColumn string,
 	s schema.Metrics,
+	cat *metadataCatalog,
 ) (chplan.Node, chplan.Expr, bool) {
 	switch {
 	case bucketSuffixed != "":
@@ -339,7 +343,7 @@ func lowerHistogramSelectorInput(
 		if pred != nil {
 			fanInput = &chplan.Filter{Input: scan, Predicate: pred}
 		}
-		selectorInput := wrapHistogramBucketFanout(fanInput, bucketSuffixed, s)
+		selectorInput := wrapHistogramBucketFanout(fanInput, bucketSuffixed, s, cat)
 		leSchema := s
 		leSchema.ResourceAttributesColumn = ""
 		if lePred := buildPredicate(bucketLeMatchers, leSchema); lePred != nil {
@@ -347,7 +351,7 @@ func lowerHistogramSelectorInput(
 		}
 		return selectorInput, nil, true
 	case companionValueColumn != "":
-		return wrapHistogramCompanionProject(scan, companionValueColumn, s), pred, true
+		return wrapHistogramCompanionProject(scan, companionValueColumn, s, cat), pred, true
 	}
 	return scan, pred, false
 }
@@ -481,7 +485,7 @@ func lowerVectorSelector(v *parser.VectorSelector, s schema.Metrics, ctx lowerCt
 	// outer Filter on `Attributes['le']` (the column doesn't exist on
 	// the raw scan row).
 	selectorInput, pred, attributesPreMerged := lowerHistogramSelectorInput(
-		scan, pred, bucketSuffixed, bucketLeMatchers, companionValueColumn, s,
+		scan, pred, bucketSuffixed, bucketLeMatchers, companionValueColumn, s, ctx.catalog,
 	)
 
 	// Resolve the effective evaluation anchor for this selector.
@@ -587,6 +591,9 @@ func lowerVectorSelector(v *parser.VectorSelector, s schema.Metrics, ctx lowerCt
 	// metadata lowerings run with step==0 and inRangeVector==false, so they
 	// fall through to exactly this seam.
 	if ctx.metadataFullRange {
+		if ctx.catalog != nil {
+			return wrapMetadataCatalog(selectorInput, pred, ctx.start, ctx.end, s, ctx.catalog), nil
+		}
 		return wrapMetadataFullRange(selectorInput, pred, ctx.start, ctx.end, s), nil
 	}
 	// Instant-vector context: the LWR wrapper applies both the
@@ -611,26 +618,28 @@ func lowerVectorSelector(v *parser.VectorSelector, s schema.Metrics, ctx lowerCt
 // here keeps the downstream rate / arithmetic expressions consistent
 // with the gauge / sum-table path (where `Value` is already
 // `Float64`).
-func wrapHistogramCompanionProject(scan *chplan.Scan, sourceColumn string, s schema.Metrics) chplan.Node {
-	return &chplan.Project{
-		Input: scan,
-		Projections: []chplan.Projection{
-			{Expr: &chplan.ColumnRef{Name: s.MetricNameColumn}, Alias: s.MetricNameColumn},
-			// Merge resource attributes here (raw ResourceAttributes in
-			// scope on the histogram Scan); the canonical quadruple this
-			// Project exposes drops the raw column, so the selector seam
-			// above treats this path as attributes-pre-merged.
-			{Expr: mergeResourceAttributesExpr(s), Alias: s.AttributesColumn},
-			{Expr: &chplan.ColumnRef{Name: s.TimestampColumn}, Alias: s.TimestampColumn},
-			{
-				Expr: &chplan.FuncCall{
-					Name: "toFloat64",
-					Args: []chplan.Expr{&chplan.ColumnRef{Name: sourceColumn}},
-				},
-				Alias: s.ValueColumn,
-			},
-		},
+func wrapHistogramCompanionProject(scan *chplan.Scan, sourceColumn string, s schema.Metrics, cat *metadataCatalog) chplan.Node {
+	projections := []chplan.Projection{
+		{Expr: &chplan.ColumnRef{Name: s.MetricNameColumn}, Alias: s.MetricNameColumn},
 	}
+	// Merge resource attributes here (raw ResourceAttributes in scope on
+	// the histogram Scan); the canonical quadruple this Project exposes
+	// drops the raw column, so the selector seam above treats this path as
+	// attributes-pre-merged. Catalog mode keeps the raw sources instead —
+	// see [catalogAttributesProjections].
+	projections = append(projections, selectorLabelProjections(cat, s)...)
+	projections = append(
+		projections,
+		chplan.Projection{Expr: &chplan.ColumnRef{Name: s.TimestampColumn}, Alias: s.TimestampColumn},
+		chplan.Projection{
+			Expr: &chplan.FuncCall{
+				Name: "toFloat64",
+				Args: []chplan.Expr{&chplan.ColumnRef{Name: sourceColumn}},
+			},
+			Alias: s.ValueColumn,
+		},
+	)
+	return &chplan.Project{Input: scan, Projections: projections}
 }
 
 // needCompanionUnion reports whether the classic-histogram-companion
@@ -692,14 +701,14 @@ func lowerCompanionUnion(
 	bareName, suffixedName, sourceColumn string,
 ) (chplan.Node, error) {
 	inputs := []chplan.Node{
-		buildHistogramCompanionArm(s, matchers, bareName, suffixedName, sourceColumn),
+		buildHistogramCompanionArm(s, matchers, bareName, suffixedName, sourceColumn, ctx.catalog),
 	}
 	// One literal-suffixed-name arm per distinct value table the name may live
 	// in: the Sum table (hostmetrics cumulative sums) and the Gauge table
 	// (standalone `<x>_sum`/`<x>_count` gauges — the yace CloudWatch-suffix
 	// case). Empty arms are cost-free under the per-arm MetricName filter.
 	for _, t := range literalCompanionValueTables(s) {
-		inputs = append(inputs, buildLiteralNameCompanionArm(s, matchers, suffixedName, t))
+		inputs = append(inputs, buildLiteralNameCompanionArm(s, matchers, suffixedName, t, ctx.catalog))
 	}
 	selectorInput := chplan.Node(&chplan.UnionAll{Inputs: inputs})
 	anchor, err := selectorAnchor(v, ctx)
@@ -734,6 +743,9 @@ func lowerCompanionUnion(
 	// window, no LWR staleness collapse — same seam as the single-table
 	// path above. pred is nil here (already applied per union arm).
 	if ctx.metadataFullRange {
+		if ctx.catalog != nil {
+			return wrapMetadataCatalog(selectorInput, nil, ctx.start, ctx.end, s, ctx.catalog), nil
+		}
 		return wrapMetadataFullRange(selectorInput, nil, ctx.start, ctx.end, s), nil
 	}
 	return wrapInstantLatestPerSeries(selectorInput, nil, anchor, s), nil
@@ -752,11 +764,13 @@ func lowerCompanionUnion(
 // Non-MetricName matchers (attribute / service / regex matchers the
 // user wrote alongside `__name__`) flow through unchanged so the arm's
 // scan-side Filter still narrows on every other matcher. The bare
-// `__name__` rewrite is local to this arm — the sum arm
-// (`buildSumCompanionArm`) sees the suffixed name in matcher form.
+// `__name__` rewrite is local to this arm — the literal-name arms
+// (`buildLiteralNameCompanionArm`) see the suffixed name in matcher
+// form.
 func buildHistogramCompanionArm(
 	s schema.Metrics, matchers []*labels.Matcher,
 	bareName, suffixedName, sourceColumn string,
+	cat *metadataCatalog,
 ) chplan.Node {
 	armMatchers := rewriteMetricName(matchers, bareName)
 	scan := &chplan.Scan{Table: s.HistogramTable}
@@ -764,25 +778,27 @@ func buildHistogramCompanionArm(
 	if pred := buildPredicate(armMatchers, s); pred != nil {
 		armInput = &chplan.Filter{Input: scan, Predicate: pred}
 	}
-	return &chplan.Project{
-		Input: armInput,
-		Projections: []chplan.Projection{
-			{Expr: &chplan.LitString{V: suffixedName}, Alias: s.MetricNameColumn},
-			// Merge resource attributes per-arm: the raw ResourceAttributes
-			// column is in scope here (the arm scans the histogram table
-			// directly) but is dropped from the canonical quadruple the
-			// UnionAll exposes, so the post-union seam cannot reference it.
-			{Expr: mergeResourceAttributesExpr(s), Alias: s.AttributesColumn},
-			{Expr: &chplan.ColumnRef{Name: s.TimestampColumn}, Alias: s.TimestampColumn},
-			{
-				Expr: &chplan.FuncCall{
-					Name: "toFloat64",
-					Args: []chplan.Expr{&chplan.ColumnRef{Name: sourceColumn}},
-				},
-				Alias: s.ValueColumn,
-			},
-		},
+	projections := []chplan.Projection{
+		{Expr: &chplan.LitString{V: suffixedName}, Alias: s.MetricNameColumn},
 	}
+	// Merge resource attributes per-arm: the raw ResourceAttributes column
+	// is in scope here (the arm scans the histogram table directly) but is
+	// dropped from the canonical quadruple the UnionAll exposes, so the
+	// post-union seam cannot reference it. Catalog mode passes the raw
+	// sources through instead — see [catalogAttributesProjections].
+	projections = append(projections, selectorLabelProjections(cat, s)...)
+	projections = append(
+		projections,
+		chplan.Projection{Expr: &chplan.ColumnRef{Name: s.TimestampColumn}, Alias: s.TimestampColumn},
+		chplan.Projection{
+			Expr: &chplan.FuncCall{
+				Name: "toFloat64",
+				Args: []chplan.Expr{&chplan.ColumnRef{Name: sourceColumn}},
+			},
+			Alias: s.ValueColumn,
+		},
+	)
+	return &chplan.Project{Input: armInput, Projections: projections}
 }
 
 // buildLiteralNameCompanionArm assembles a literal-suffixed-name arm of the
@@ -796,6 +812,7 @@ func buildHistogramCompanionArm(
 // histogram arm needs the cast because its Count column is UInt64).
 func buildLiteralNameCompanionArm(
 	s schema.Metrics, matchers []*labels.Matcher, suffixedName, table string,
+	cat *metadataCatalog,
 ) chplan.Node {
 	// Defensive: thread the suffixed name back through rewriteMetricName
 	// so any non-Equal `__name__` matchers in the input list (regex
@@ -818,32 +835,33 @@ func buildLiteralNameCompanionArm(
 	if pred := buildPredicate(armMatchers, s); pred != nil {
 		armInput = &chplan.Filter{Input: scan, Predicate: pred}
 	}
-	return &chplan.Project{
-		Input: armInput,
-		Projections: []chplan.Projection{
-			{Expr: &chplan.ColumnRef{Name: s.MetricNameColumn}, Alias: s.MetricNameColumn},
-			// Merge resource attributes per-arm (see buildHistogramCompanionArm):
-			// raw ResourceAttributes is in scope on the sum table but dropped
-			// by the canonical quadruple the UnionAll exposes.
-			{Expr: mergeResourceAttributesExpr(s), Alias: s.AttributesColumn},
-			{Expr: &chplan.ColumnRef{Name: s.TimestampColumn}, Alias: s.TimestampColumn},
-			{Expr: &chplan.ColumnRef{Name: s.ValueColumn}, Alias: s.ValueColumn},
-		},
+	projections := []chplan.Projection{
+		{Expr: &chplan.ColumnRef{Name: s.MetricNameColumn}, Alias: s.MetricNameColumn},
 	}
+	// Merge resource attributes per-arm (see buildHistogramCompanionArm):
+	// raw ResourceAttributes is in scope on the sum table but dropped by
+	// the canonical quadruple the UnionAll exposes. Catalog mode passes the
+	// raw sources through instead.
+	projections = append(projections, selectorLabelProjections(cat, s)...)
+	projections = append(
+		projections,
+		chplan.Projection{Expr: &chplan.ColumnRef{Name: s.TimestampColumn}, Alias: s.TimestampColumn},
+		chplan.Projection{Expr: &chplan.ColumnRef{Name: s.ValueColumn}, Alias: s.ValueColumn},
+	)
+	return &chplan.Project{Input: armInput, Projections: projections}
 }
 
 // augmentSelectorAttributes wraps `input` with a Project that rebinds
 // the Attributes column to `mapConcat(Attributes, <synthesised top-
-// level columns>)` when the enclosing aggregation's by-clause
-// (threaded via [lowerCtx.outerByLabels]) references a label that
-// routes to a dedicated top-level OTel-CH column. When the by-clause
-// references no such label — the common case — the function returns
-// `input` unchanged so existing fixture SQL stays byte-identical.
+// level columns>)` so every projected series carries the dedicated
+// top-level OTel-CH columns the schema configures. The function returns
+// `input` unchanged only when the rebind would be an identity map — a
+// schema with neither a ResourceAttributes column nor a dedicated one.
 //
 // The Project's column shape preserves the canonical Sample-row
 // quadruple (MetricName, Attributes, TimeUnix, Value) the downstream
 // LWR / RangeWindow consumes. The dedicated top-level column
-// (ServiceName) is read by `augmentAttributesForOuterByExpr` from the
+// (ServiceName) is read by `augmentAttributesForTopLevelExpr` from the
 // row's input scope — when `input` is a Scan / Filter the column is
 // directly addressable; when `input` is a `wrapHistogramCompanion-
 // Project` the column flows through unchanged because the histogram
@@ -880,20 +898,42 @@ func augmentSelectorAttributes(input chplan.Node, ctx lowerCtx, s schema.Metrics
 // selectorAttributesExpr returns the rebound Attributes expression for the
 // selector Project: the base resource-merge
 // (`mapUpdate(sanitize(ResourceAttributes), Attributes)`) with the
-// outer-by top-level-column overlay (`mapConcat(<base>, mapFilter(…))`)
-// composed on top when the enclosing aggregation references a top-level
-// label. When neither applies it is the bare Attributes ColumnRef, and
-// [augmentSelectorAttributes] skips the Project entirely.
+// dedicated top-level-column overlay (`mapConcat(<base>, mapFilter(…))`)
+// composed on top. When neither applies it is the bare Attributes
+// ColumnRef, and [augmentSelectorAttributes] skips the Project entirely.
+//
+// The overlay is unconditional because a dedicated column carries part of
+// the series identity on every row, not only on rows a by-clause happens
+// to group by: `service.name` is removed from the ResourceAttributes arm
+// (see [dedicatedResourceKeys]) on the promise that this path re-adds it,
+// so gating the overlay on the query shape dropped `service_name` from
+// every bare selector's projected labels.
 func selectorAttributesExpr(ctx lowerCtx, s schema.Metrics) chplan.Expr {
 	base := mergeResourceAttributesExpr(s)
-	if ctx.attributesPreMerged {
-		// The selector input already carries the merge in its Attributes
-		// column (companion-union arms merge per-arm); re-deriving it here
-		// would reference an out-of-scope ResourceAttributes. Overlay the
-		// outer-by columns on the bare (already-merged) Attributes column.
-		base = &chplan.ColumnRef{Name: s.AttributesColumn}
+	if ctx.catalog != nil {
+		// Catalog mode answers with ONE column resolved at the leaf, so the
+		// merged map is never read: building it here would rebuild every
+		// row's whole attribute map (two mapFromArrays over a per-key regex)
+		// only for the catalog projection to subscript one key out of it.
+		// Leaving Attributes bare also keeps the raw ResourceAttributes /
+		// dedicated columns in scope for [catalogLabelValuesExpr], and keeps
+		// the matcher predicate un-sunk so it lands on one Filter with the
+		// metadata window bound. The dedicated-column overlay is skipped for
+		// the same reason: [dedicatedLabelColumns] already resolves those
+		// columns directly.
+		return &chplan.ColumnRef{Name: s.AttributesColumn}
 	}
-	if overlay := augmentAttributesForOuterByExpr(s, ctx.outerByLabels, base); overlay != nil {
+	if ctx.attributesPreMerged {
+		// The selector input already carries BOTH the merge and the
+		// dedicated-column overlay in its Attributes column — each
+		// companion-union arm folds them in via [selectorAttributesSource].
+		// Re-deriving either here would reference an out-of-scope
+		// ResourceAttributes / ServiceName: the arms collapse to the
+		// canonical Sample quadruple, so the raw columns are gone above the
+		// union.
+		return &chplan.ColumnRef{Name: s.AttributesColumn}
+	}
+	if overlay := augmentAttributesForTopLevelExpr(s, base); overlay != nil {
 		return overlay
 	}
 	return base
@@ -1057,31 +1097,8 @@ func wrapInstantLatestPerSeries(scan chplan.Node, pred chplan.Expr, anchor evalA
 // the row count to the number of distinct series, keeping a wide
 // metadata window cheap on the wire.
 func wrapMetadataFullRange(scan chplan.Node, pred chplan.Expr, start, end time.Time, s schema.Metrics) chplan.Node {
-	combined := pred
-	addBound := func(b chplan.Expr) {
-		if combined == nil {
-			combined = b
-			return
-		}
-		combined = &chplan.Binary{Op: chplan.OpAnd, Left: combined, Right: b}
-	}
-	if !start.IsZero() {
-		addBound(&chplan.Binary{
-			Op:    chplan.OpGe,
-			Left:  &chplan.ColumnRef{Name: s.TimestampColumn},
-			Right: metadataBoundExpr(start),
-		})
-	}
-	if !end.IsZero() {
-		addBound(&chplan.Binary{
-			Op:    chplan.OpLe,
-			Left:  &chplan.ColumnRef{Name: s.TimestampColumn},
-			Right: metadataBoundExpr(end),
-		})
-	}
-
 	input := scan
-	if combined != nil {
+	if combined := metadataWindowPredicate(pred, start, end, s); combined != nil {
 		input = &chplan.Filter{Input: scan, Predicate: combined}
 	}
 
@@ -1110,6 +1127,40 @@ func wrapMetadataFullRange(scan chplan.Node, pred chplan.Expr, start, end time.T
 			{Expr: &chplan.ColumnRef{Name: metaValueAlias}, Alias: s.ValueColumn},
 		},
 	}
+}
+
+// metadataWindowPredicate ANDs the closed `[start,end]` metadata window
+// onto pred. Each bound is omitted when zero — a no-bound side scans the
+// whole table, matching reference Prometheus's min/max-retention default.
+// Returns nil when there is nothing to filter on (no matchers, no window),
+// so callers emit no Filter at all.
+//
+// Shared by [wrapMetadataFullRange] and [wrapMetadataCatalog] so the two
+// metadata seams can never drift on window semantics.
+func metadataWindowPredicate(pred chplan.Expr, start, end time.Time, s schema.Metrics) chplan.Expr {
+	combined := pred
+	addBound := func(b chplan.Expr) {
+		if combined == nil {
+			combined = b
+			return
+		}
+		combined = &chplan.Binary{Op: chplan.OpAnd, Left: combined, Right: b}
+	}
+	if !start.IsZero() {
+		addBound(&chplan.Binary{
+			Op:    chplan.OpGe,
+			Left:  &chplan.ColumnRef{Name: s.TimestampColumn},
+			Right: metadataBoundExpr(start),
+		})
+	}
+	if !end.IsZero() {
+		addBound(&chplan.Binary{
+			Op:    chplan.OpLe,
+			Left:  &chplan.ColumnRef{Name: s.TimestampColumn},
+			Right: metadataBoundExpr(end),
+		})
+	}
+	return combined
 }
 
 // metadataBoundExpr renders a metadata window bound as a
@@ -1442,9 +1493,34 @@ func matcherToExpr(m *labels.Matcher, s schema.Metrics) chplan.Expr {
 	if m.Name == model.MetricNameLabel {
 		return metricNamePredicate(m, s)
 	}
+	return &chplan.Binary{
+		Op:    matchOp(m.Type),
+		Left:  rawLabelValueExpr(s, m.Name),
+		Right: &chplan.LitString{V: m.Value},
+	}
+}
+
+// rawLabelValueExpr resolves the Prom label promLabel to the expression
+// that yields ITS VALUE on a RAW metric row — branches 2 to 4 of
+// [matcherToExpr]'s routing, factored out so the matcher predicate and the
+// label-values catalog projection ([catalogLabelValuesExpr]) resolve a
+// label the SAME way. Any divergence between the two would let the catalog
+// advertise values no selector can match, or hide values a selector does
+// match.
+//
+// The row is raw: the caller must not have replaced Attributes with the
+// merged/renamed read-path projection, because this expression reads the
+// dedicated column and the ResourceAttributes map directly.
+//
+// `__name__` is NOT handled here — it resolves against the MetricName
+// column and, in matcher position, carries its own dotted-candidate
+// fan-out ([metricNamePredicate]).
+//
+// The merged-row counterpart is [mergedLabelValueExpr].
+func rawLabelValueExpr(s schema.Metrics, promLabel string) chplan.Expr {
 	var lhs chplan.Expr
-	mapLookup := attributeLookup(s.AttributesColumn, m.Name)
-	if col := schemaTopLevelColumn(s, m.Name); col != "" {
+	mapLookup := attributeLookup(s.AttributesColumn, promLabel)
+	if col := schemaTopLevelColumn(s, promLabel); col != "" {
 		lhs = &chplan.FuncCall{
 			Name: "coalesce",
 			Args: []chplan.Expr{
@@ -1458,7 +1534,7 @@ func matcherToExpr(m *labels.Matcher, s schema.Metrics) chplan.Expr {
 				mapLookup,
 			},
 		}
-	} else if resArm := resourceMatcherFallback(s, m.Name); resArm != nil {
+	} else if resArm := resourceMatcherFallback(s, promLabel); resArm != nil {
 		// BRANCH 3 — Attributes ∪ ResourceAttributes, Attributes-win.
 		//
 		//   coalesce(nullIf(Attributes[cands], ''),
@@ -1478,25 +1554,37 @@ func matcherToExpr(m *labels.Matcher, s schema.Metrics) chplan.Expr {
 		// string (not NULL): a negative matcher `{env!="prod"}` must KEEP a
 		// row that has no `env` at all (Prom "absent label → empty string"),
 		// and CH three-valued logic would otherwise drop the NULL row.
-		lhs = &chplan.FuncCall{
-			Name: "coalesce",
-			Args: []chplan.Expr{
-				&chplan.FuncCall{
-					Name: "nullIf",
-					Args: []chplan.Expr{mapLookup, &chplan.LitString{V: ""}},
-				},
-				resArm,
-				&chplan.LitString{V: ""},
+		args := []chplan.Expr{
+			&chplan.FuncCall{
+				Name: "nullIf",
+				Args: []chplan.Expr{mapLookup, &chplan.LitString{V: ""}},
 			},
+			resArm,
 		}
+		// The dot/underscore candidate chain inside resArm cannot reach a
+		// configured resource key whose Prom spelling differs from it by any
+		// OTHER separator (`a-b`, `a b`) — those keys are only discoverable
+		// by inverting the sanitisation over the configured allowlist, which
+		// [configuredResourceKeysFor] does exactly. Each extra key becomes
+		// one more coalesce arm AFTER the candidate chain, so an allowlist
+		// entry never displaces a spelling the chain already resolves.
+		for _, k := range configuredResourceKeysFor(s, promLabel) {
+			args = append(args, &chplan.FuncCall{
+				Name: "nullIf",
+				Args: []chplan.Expr{
+					&chplan.MapAccess{
+						Map: &chplan.ColumnRef{Name: s.ResourceAttributesColumn},
+						Key: &chplan.LitString{V: k},
+					},
+					&chplan.LitString{V: ""},
+				},
+			})
+		}
+		lhs = &chplan.FuncCall{Name: "coalesce", Args: append(args, &chplan.LitString{V: ""})}
 	} else {
 		lhs = mapLookup
 	}
-	return &chplan.Binary{
-		Op:    matchOp(m.Type),
-		Left:  lhs,
-		Right: &chplan.LitString{V: m.Value},
-	}
+	return lhs
 }
 
 // metricNamePredicate resolves a `__name__` matcher against the
@@ -1649,6 +1737,21 @@ func metricNamePredicate(m *labels.Matcher, s schema.Metrics) chplan.Expr {
 // internal underscore now emits the if-chain. The chplan IR snapshot
 // expands accordingly; `just update-golden` regenerates the SQL +
 // chplan sections in lock-step.
+// attributeLookupKeys returns the storage keys [attributeLookup] probes
+// for the Prom label `key`, in probe order. Callers that need to know
+// which spellings the chain already covers (see
+// [configuredResourceKeysFor]) read it instead of re-deriving the rule.
+func attributeLookupKeys(key string) []string {
+	if !format.PromLabelNeedsDottedFallback(key) {
+		return []string{key}
+	}
+	candidates := format.PromLabelToOTelCandidates(key)
+	if len(candidates) <= 1 {
+		return []string{key}
+	}
+	return candidates
+}
+
 func attributeLookup(col, key string) chplan.Expr {
 	if !format.PromLabelNeedsDottedFallback(key) {
 		return &chplan.MapAccess{
@@ -2285,20 +2388,7 @@ func lowerAggregate(a *parser.AggregateExpr, s schema.Metrics, ctx lowerCtx) (ch
 		return lowerLimitRatio(a, s, ctx)
 	}
 
-	// Thread the outer by-clause's labels down so the inner selector
-	// path can inflate Attributes with the top-level OTel-CH columns
-	// (currently `service_name` → `ServiceName`) the outer aggregate
-	// needs to partition over. Only `by(...)` propagates — `without(...)`
-	// exclusion semantics don't reference specific columns, so the
-	// without branch keeps the lean Attributes shape. See
-	// [augmentAttributesForOuterByExpr] for the resulting Project wrap and
-	// [internal/logql.lowerCtx.OuterByLabels] for the LogQL precedent
-	// (PR #666 / task #218).
-	innerCtx := ctx
-	if !a.Without {
-		innerCtx = ctx.withOuterByLabels(a.Grouping)
-	}
-	input, err := lower(a.Expr, s, innerCtx)
+	input, err := lower(a.Expr, s, ctx)
 	if err != nil {
 		return nil, err
 	}

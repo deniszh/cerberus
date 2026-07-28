@@ -29,7 +29,6 @@ import (
 	"github.com/tsouza/cerberus/internal/api/prom"
 	"github.com/tsouza/cerberus/internal/api/tempo"
 	tempogrpc "github.com/tsouza/cerberus/internal/api/tempo/grpc"
-	"github.com/tsouza/cerberus/internal/autotune"
 	"github.com/tsouza/cerberus/internal/chclient"
 	"github.com/tsouza/cerberus/internal/chopt"
 	"github.com/tsouza/cerberus/internal/config"
@@ -37,7 +36,7 @@ import (
 	"github.com/tsouza/cerberus/internal/optcorpus"
 	"github.com/tsouza/cerberus/internal/preflight"
 	"github.com/tsouza/cerberus/internal/promql"
-	"github.com/tsouza/cerberus/internal/routerrules"
+	"github.com/tsouza/cerberus/internal/routememo"
 	"github.com/tsouza/cerberus/internal/schema"
 	"github.com/tsouza/cerberus/internal/schema/ddl"
 	"github.com/tsouza/cerberus/internal/schemaboot"
@@ -95,11 +94,6 @@ func newAdmitLimiters(cfg config.Config, logger *slog.Logger) (*admit.Limiter, *
 // skips the gRPC branch and shutdown skips GracefulStop).
 type apiHeads struct {
 	grpcServer *grpc.Server
-	// autotuneReporter exposes the self-driving solver's live decision state to
-	// the /info/autotune handler. Non-nil only when the prom head (hence the
-	// solver) is built; it reports "disabled"/"dormant" when the loop isn't
-	// running.
-	autotuneReporter *autotune.Reporter
 }
 
 // mountAPIHeads builds and mounts ONLY the query heads enabled by
@@ -129,10 +123,6 @@ func mountAPIHeads(
 	// observes only live heads (a disabled head has no engine to observe).
 	var engines []*engine.Engine
 
-	// autotuneReporter is populated when the prom head builds the solver; it
-	// backs GET /info/autotune. Nil when prom (and thus the solver) is disabled.
-	var autotuneReporter *autotune.Reporter
-
 	if cfg.HeadEnabled(config.HeadProm) {
 		// Per-head Client VIEW (#94): own breaker over the shared pool. Built
 		// only for the prom head — and the prom-only sharded-pushdown solver is
@@ -146,16 +136,6 @@ func mountAPIHeads(
 		promHandler := newPromHandler(promClient, cfg, optSet, evalSolver, promLimiter, logger)
 		promHandler.Mount(traceMux)
 		engines = append(engines, promHandler.Engine)
-
-		// Self-driving threshold loop: when enabled (default) and the solver is
-		// in auto mode, periodically refit MinFanout / MinAnchorPairs from the
-		// router corpus and hot-swap changes into the live Planner. It runs on
-		// the server lifecycle ctx, so it exits on shutdown. The returned reporter
-		// backs GET /info/autotune (populated even when the loop stays dormant).
-		autotuneReporter = startAutotune(ctx, evalSolver, promClient, cfg, logger)
-		if err := autotune.RegisterMetrics(autotuneReporter); err != nil {
-			logger.Warn("autotune metrics registration failed; /info/autotune still serves this pod", "err", err)
-		}
 	}
 
 	if cfg.HeadEnabled(config.HeadLoki) {
@@ -191,7 +171,7 @@ func mountAPIHeads(
 	// hot path).
 	startOptCorpus(ctx, logger, client, cfg, engines...)
 
-	return apiHeads{grpcServer: grpcServer, autotuneReporter: autotuneReporter}, nil
+	return apiHeads{grpcServer: grpcServer}, nil
 }
 
 // enabledHeadNames returns the enabled heads in the canonical prom,loki,tempo
@@ -356,6 +336,14 @@ func run() error {
 	logger = config.NewTelemetryLogger(os.Stderr, cfg.Log, providers.LoggerProvider)
 	slog.SetDefault(logger)
 
+	// Route the OTel SDK's own failures (export batches it could not
+	// ship, collect / shutdown errors) into that same structured logger
+	// at WARN. Installed right after the stage-2 logger so a failure of
+	// the pipeline carrying cerberus's metrics, traces and logs is
+	// itself visible — on stderr always, and over OTLP whenever the
+	// bridge is still up.
+	telemetry.InstallErrorHandler(logger)
+
 	if cfg.OTLP.Endpoint != "" {
 		logger.Info(
 			"OTLP exporters enabled",
@@ -439,7 +427,7 @@ func run() error {
 	// readiness probe uses for its live reachability/breaker fields, and
 	// reuses the /readyz readiness condition for "ready". Like the health
 	// probes it bypasses otelhttp (low-frequency metadata scrape, no spans).
-	infoHandler := info.New(infoOptions(client, cfg, optRes, schemaReady, schemaPresent, startTime, heads.autotuneReporter))
+	infoHandler := info.New(infoOptions(client, cfg, optRes, schemaReady, schemaPresent, startTime))
 
 	rootMux := http.NewServeMux()
 	healthHandler.Mount(rootMux)
@@ -502,15 +490,6 @@ const solverGateReserve = 2
 // teardown after a shutdown signal before the process exits regardless.
 const gracefulShutdownTimeout = 10 * time.Second
 
-// buildSolver constructs the sharded-pushdown solver from the CERBERUS_*
-// environment and wires its data-plane hooks. The Config is validated
-// fail-fast (an invalid CERBERUS_EVAL_ROUTE / threshold aborts startup). The
-// GLOBAL gate is sized from the chclient pool (MaxOpenConns − reserve) and
-// shared across heads via the single returned *solver.Solver. Under the
-// phase-2 default (Mode=auto) eligible, above-threshold plans route B through
-// the Executor; everything else fails toward route A. Operators pin
-// CERBERUS_EVAL_ROUTE=single to keep the Executor dormant (the Planner still
-// classifies for the shadow header, but never routes).
 // newPromHandler builds the prom head's handler with its engine (per-head
 // Client view + seed optimizer + solver), limiter, and runtime knobs wired in.
 func newPromHandler(client *chclient.Client, cfg config.Config, optSet chopt.EnabledSet, evalSolver *solver.Solver, limiter *admit.Limiter, logger *slog.Logger) *prom.Handler {
@@ -521,12 +500,49 @@ func newPromHandler(client *chclient.Client, cfg config.Config, optSet chopt.Ena
 		Solver:          evalSolver,
 		Settings:        settingsRules(cfg, optSet),
 		MaxQuerySamples: client.MaxQuerySamples(),
+		RouteMemo:       buildRouteMemo(evalSolver, logger),
 	}
 	h.Limiter = limiter
 	h.Version = Version
 	h.Lowerers = nativeRangeLowerers(optSet)
 	h.QueryTimeout = cfg.ClickHouse.QueryTimeout
 	return h
+}
+
+// buildRouteMemo wires the failure-driven route memo (internal/routememo,
+// docs/solver.md §"Failure-driven route memo") when explicitly enabled via
+// CERBERUS_SOLVER_ROUTE_MEMO_ENABLED (default false — see
+// solver.Config.RouteMemoEnabled's doc for why this is opt-in rather than
+// riding along with Mode=auto/sharded automatically). Returns nil (the
+// engine's byte-unchanged, feature-off default) when disabled or when
+// evalSolver is nil.
+//
+// The pressure damper's correlation window is the solver's OWN effective
+// wall-clock deadline (Solver.EffectiveTimeout) — the horizon a single
+// fan-out's resource pressure stays live server-side, per routememo.New's
+// own doc — rather than a second, independently-configured duration that
+// could drift out of step with it. RouteMemoEntryTTL / RouteMemoReValidationFraction
+// (both zero-value-means-"use the routememo package default") are applied
+// after construction so an operator can override either without this
+// function needing to know the routememo package's own default constants.
+func buildRouteMemo(evalSolver *solver.Solver, logger *slog.Logger) *routememo.Memo {
+	if evalSolver == nil || !evalSolver.Cfg.RouteMemoEnabled {
+		return nil
+	}
+	memo := routememo.New(evalSolver.EffectiveTimeout())
+	// Both setters no-op on the Config zero value, so these calls are safe
+	// unconditionally regardless of whether the operator set either var —
+	// an unset RouteMemoEntryTTL / RouteMemoReValidationFraction leaves the
+	// memo on the routememo package's own default.
+	memo.SetEntryTTL(evalSolver.Cfg.RouteMemoEntryTTL)
+	memo.SetReValidationFraction(evalSolver.Cfg.RouteMemoReValidationFraction)
+	logger.Info(
+		"failure-driven route memo wired",
+		"pressure_window", evalSolver.EffectiveTimeout(),
+		"entry_ttl", evalSolver.Cfg.RouteMemoEntryTTL,
+		"revalidation_fraction", evalSolver.Cfg.RouteMemoReValidationFraction,
+	)
+	return memo
 }
 
 // nativeRangeLowerers builds the BOOT-WIRED polymorphic lowering dispatch table
@@ -636,7 +652,6 @@ func infoOptions(
 	schemaReady health.SchemaReadyFunc,
 	schemaPresent health.SchemaPresentFunc,
 	startTime time.Time,
-	autotuneReporter *autotune.Reporter,
 ) info.Options {
 	probe := client.ForHead(chclient.HeadProbe)
 
@@ -678,12 +693,6 @@ func infoOptions(
 		SchemaReady: schemaReadyNow,
 		Ready: func(ctx context.Context) bool {
 			return probe.Ping(ctx) == nil && schemaPresentNow() && schemaReadyNow()
-		},
-		Autotune: func() (info.AutotuneStatus, bool) {
-			if autotuneReporter == nil {
-				return info.AutotuneStatus{}, false
-			}
-			return mapAutotuneStatus(autotuneReporter.Snapshot()), true
 		},
 	}
 }
@@ -858,6 +867,11 @@ func probeTSGridCapabilityOverBootstrap(ctx context.Context, chCfg chclient.Conf
 	return bootClient.ProbeTSGridCapability(ctx)
 }
 
+// maxOptCorpusSourceTimeout caps the per-scan wall-clock bound derived from
+// the reconcile interval, so a long interval cannot hand one corpus SELECT
+// minutes of runway.
+const maxOptCorpusSourceTimeout = 30 * time.Second
+
 // startOptCorpus starts the async system.query_log performance-corpus
 // reconciler when CERBERUS_CH_OPT_CORPUS_ENABLED is set. It is production-only
 // (system.query_log access) and returns a no-op Observe sink plus a nil
@@ -878,8 +892,8 @@ func startOptCorpus(ctx context.Context, logger *slog.Logger, client *chclient.C
 	// reconciler goroutine; the server-side max_execution_time is the primary
 	// cap, this is the belt-and-braces client deadline.
 	srcTimeout := cfg.CHOptCorpus.Interval / 2
-	if srcTimeout <= 0 || srcTimeout > 30*time.Second {
-		srcTimeout = 30 * time.Second
+	if srcTimeout <= 0 || srcTimeout > maxOptCorpusSourceTimeout {
+		srcTimeout = maxOptCorpusSourceTimeout
 	}
 	// Derive the query_log lookback from the reconcile interval so a longer
 	// interval still covers more than one scan worth of dispatched queries
@@ -953,6 +967,15 @@ func attachQueryObserver(corpus *optcorpus.Reconciler, engines ...*engine.Engine
 	}
 }
 
+// buildSolver constructs the sharded-pushdown solver from the CERBERUS_*
+// environment and wires its data-plane hooks. The Config is validated
+// fail-fast (an invalid CERBERUS_EVAL_ROUTE / threshold aborts startup). The
+// GLOBAL gate is sized from the chclient pool (MaxOpenConns − reserve) and
+// shared across heads via the single returned *solver.Solver. Under the
+// phase-2 default (Mode=auto) eligible, above-threshold plans route B through
+// the Executor; everything else fails toward route A. Operators pin
+// CERBERUS_EVAL_ROUTE=single to keep the Executor dormant (the Planner still
+// classifies for the shadow header, but never routes).
 func buildSolver(
 	logger *slog.Logger,
 	chCfg chclient.Config,
@@ -1002,115 +1025,6 @@ func buildSolver(
 		"min_anchor_pairs", cfg.MinAnchorPairs,
 	)
 	return s, nil
-}
-
-// autotuneCorpusWindow bounds how far back the self-driving fit reads the router
-// corpus: recent enough to track a shifting workload, wide enough to accumulate
-// the route-A OOM evidence the fit keys on.
-const autotuneCorpusWindow = 7 * 24 * time.Hour
-
-// startAutotune launches the self-driving threshold loop when it is enabled
-// (default) and the solver is in auto mode — single / sharded carry no cost gate
-// to tune, so it no-ops there, and a fixed-threshold deployment
-// (CERBERUS_SOLVER_AUTOTUNE=false) pays nothing. The loop goroutine runs on the
-// server lifecycle ctx and exits when ctx is cancelled at shutdown. It always
-// returns a Reporter (backing GET /info/autotune) describing the state, even
-// when the loop stays dormant.
-func startAutotune(ctx context.Context, s *solver.Solver, client *chclient.Client, cfg config.Config, logger *slog.Logger) *autotune.Reporter {
-	configured := routerrules.Thresholds{MinFanout: s.Cfg.MinFanout, MinAnchorPairs: s.Cfg.MinAnchorPairs}
-	base := autotune.Status{
-		Enabled:             s.Cfg.Autotune,
-		Configured:          configured,
-		Live:                configured,
-		IntervalSeconds:     s.Cfg.AutotuneInterval.Seconds(),
-		CorpusWindowSeconds: autotuneCorpusWindow.Seconds(),
-	}
-
-	if !s.Cfg.Autotune || s.Cfg.Mode != solver.ModeAuto {
-		base.Reason = autotune.ReasonStatusDisabled
-		if s.Cfg.Autotune {
-			base.Reason = autotune.ReasonStatusNotAutoMode
-		}
-		return autotune.NewReporter(base)
-	}
-	// The fit reads the cerberus_router_corpus MergeTree, which is written ONLY
-	// when the query-log corpus reconciler runs with the chtable sink. Without it
-	// the table does not exist, so autotune stays dormant rather than erroring
-	// every tick against a missing table — it activates once the operator turns
-	// the corpus on (autotune defaults on, so no extra flag is needed that day).
-	if !cfg.CHOptCorpus.Enabled || cfg.CHOptCorpus.SinkMode != corpusSinkModeCHTable {
-		logger.Info(
-			"solver autotune enabled but the router corpus CH table is not being written; "+
-				"loop dormant until the corpus reconciler runs with the chtable sink",
-			"corpus_enabled", cfg.CHOptCorpus.Enabled,
-			"corpus_sink_mode", cfg.CHOptCorpus.SinkMode,
-		)
-		base.Reason = autotune.ReasonStatusCorpusUnavailable
-		return autotune.NewReporter(base)
-	}
-
-	base.Active = true
-	base.Reason = autotune.ReasonStatusActive
-	reporter := autotune.NewReporter(base)
-
-	// Rebuild the source per tick with a freshly-computed window lower bound, so
-	// the fit reads a ROLLING window (recent data) rather than a window frozen at
-	// process start that would only ever expand.
-	conn := client.Conn()
-	newTuner := func() *routerrules.Autotuner {
-		sinceUnix := float64(time.Now().Add(-autotuneCorpusWindow).Unix())
-		return routerrules.NewAutotuner(routerrules.NewCHOOMFloorSource(conn, sinceUnix))
-	}
-	loop := autotune.New(s.Planner, newTuner, s.Cfg.AutotuneInterval, logger.With("component", "autotune"), reporter)
-	go loop.Run(ctx)
-	logger.Info(
-		"solver autotune loop started",
-		"interval", s.Cfg.AutotuneInterval,
-		"corpus_window", autotuneCorpusWindow,
-		"min_fanout", s.Cfg.MinFanout,
-		"min_anchor_pairs", s.Cfg.MinAnchorPairs,
-	)
-	return reporter
-}
-
-// mapAutotuneStatus projects the autotune snapshot into the info-layer JSON
-// shape, keeping the info package decoupled from the solver stack.
-func mapAutotuneStatus(s autotune.Status) info.AutotuneStatus {
-	out := info.AutotuneStatus{
-		Enabled:             s.Enabled,
-		Active:              s.Active,
-		Reason:              s.Reason,
-		IntervalSeconds:     s.IntervalSeconds,
-		CorpusWindowSeconds: s.CorpusWindowSeconds,
-		Configured:          info.ThresholdInfo{MinFanout: s.Configured.MinFanout, MinAnchorPairs: s.Configured.MinAnchorPairs},
-		Live:                info.ThresholdInfo{MinFanout: s.Live.MinFanout, MinAnchorPairs: s.Live.MinAnchorPairs},
-		Stats: info.AutotuneStats{
-			Ticks:            s.Stats.Ticks,
-			SignalTicks:      s.Stats.SignalTicks,
-			AppliedTicks:     s.Stats.AppliedTicks,
-			ErrorTicks:       s.Stats.ErrorTicks,
-			TicksSinceChange: s.Stats.TicksSinceChange,
-			LastError:        s.Stats.LastError,
-		},
-		Outcome: info.AutotuneOutcome{
-			HasSignal:        s.Outcome.HasSignal,
-			OOMMinFanout:     s.Outcome.OOMMinFanout,
-			OOMMinAnchors:    s.Outcome.OOMMinAnchors,
-			RouteAOoms:       s.Outcome.RouteAOomCount,
-			RouteBExecutions: s.Outcome.RouteBExecutions,
-			RouteBOoms:       s.Outcome.RouteBOomCount,
-		},
-	}
-	if !s.Stats.LastChangeAt.IsZero() {
-		out.Stats.LastChangeAt = s.Stats.LastChangeAt.UTC().Format(time.RFC3339)
-	}
-	if !s.Stats.LastErrorAt.IsZero() {
-		out.Stats.LastErrorAt = s.Stats.LastErrorAt.UTC().Format(time.RFC3339)
-	}
-	if !s.Outcome.At.IsZero() {
-		out.Outcome.At = s.Outcome.At.UTC().Format(time.RFC3339)
-	}
-	return out
 }
 
 // warnIfClickHouseUnreachable performs the best-effort startup
@@ -1276,6 +1190,12 @@ func runRequirementsCheck(
 		Traces:            cfg.Traces,
 	}
 	res := preflight.RunIfEnabled(ctx, cfg.RequirementsCheck, client, req)
+	// Logged BEFORE the fatal check: a warning describes the server cerberus is
+	// pointed at, and an operator debugging a failed boot needs it just as much
+	// as one whose boot succeeds.
+	for _, w := range res.Warnings {
+		logger.Warn(w)
+	}
 	if res.Fatal != nil {
 		// Wrong-shape / too-old / unreadable — never self-heals. Exit even if
 		// some tables are also absent: a too-old server won't fix itself by
@@ -1406,6 +1326,11 @@ func reprobeSchema(
 ) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	// A boot that started ahead of ClickHouse (or ahead of its database) never
+	// got to read version(), so the re-probe is the FIRST place a server-level
+	// warning can surface. Log each distinct warning once — the loop ticks every
+	// few seconds and the findings are stable, so re-logging would be noise.
+	warned := map[string]bool{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -1413,6 +1338,12 @@ func reprobeSchema(
 		case <-ticker.C:
 		}
 		res := preflight.Run(ctx, client, req)
+		for _, w := range res.Warnings {
+			if !warned[w] {
+				warned[w] = true
+				logger.Warn(w)
+			}
+		}
 		if res.Fatal != nil {
 			logger.Warn("schema re-probe found a fatal requirement; staying unready and retrying", "err", res.Fatal)
 			continue

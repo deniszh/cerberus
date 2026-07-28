@@ -54,7 +54,7 @@ type Decision struct {
 	Slices []Slice
 
 	// Cost grid — the RAW classifier scalars Planner.Plan already computed,
-	// surfaced for the route A/B calibration corpus (stage 0). These are
+	// surfaced for the route A/B calibration corpus. These are
 	// populated for BOTH routed AND not-routed decisions: a route-A
 	// (below-threshold) query must record its N/F/D too, because the
 	// counterfactual overlap analysis compares route-A and route-B cost
@@ -78,8 +78,8 @@ type Decision struct {
 const StrategyShardedTimeslice = "sharded-timeslice"
 
 // Reason vocabulary — the values that appear on the shadow header
-// X-Cerberus-Route-Decision (docs §"The solver framework"). Every non-route
-// path sets exactly one; a true route sets ReasonRouted.
+// X-Cerberus-Route-Decision (docs/solver.md §"Eligibility signals"). Every
+// non-route path sets exactly one; a true route sets ReasonRouted.
 const (
 	// ReasonRouted: eligible AND cost thresholds cleared AND K >= 2 — the
 	// plan routes B.
