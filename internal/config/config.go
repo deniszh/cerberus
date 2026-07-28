@@ -891,48 +891,6 @@ func FromEnv() (Config, error) {
 	}, nil
 }
 
-// keepAliveFromEnv reads the CERBERUS_CH_KEEPALIVE_* knobs from the viper
-// loader. The timing knobs (idle / interval / count) are validated only when
-// keepalive is enabled — a degenerate idle/interval/count would arm a useless
-// or never-firing probe schedule. When disabled the values are inert, so they
-// are not gated (mirrors how the breaker knobs are inert when the breaker is
-// off).
-func keepAliveFromEnv(v *viper.Viper) (keepAliveInputs, error) {
-	enabled, err := getBool(v, envCHKeepAliveEnabled)
-	if err != nil {
-		return keepAliveInputs{}, err
-	}
-	idle, err := getDuration(v, envCHKeepAliveIdle)
-	if err != nil {
-		return keepAliveInputs{}, err
-	}
-	interval, err := getDuration(v, envCHKeepAliveInterval)
-	if err != nil {
-		return keepAliveInputs{}, err
-	}
-	count, err := getInt(v, envCHKeepAliveCount)
-	if err != nil {
-		return keepAliveInputs{}, err
-	}
-	if enabled {
-		if idle <= 0 {
-			return keepAliveInputs{}, fmt.Errorf("%s: must be > 0, got %s", envCHKeepAliveIdle, idle)
-		}
-		if interval <= 0 {
-			return keepAliveInputs{}, fmt.Errorf("%s: must be > 0, got %s", envCHKeepAliveInterval, interval)
-		}
-		if count <= 0 {
-			return keepAliveInputs{}, fmt.Errorf("%s: must be > 0, got %d", envCHKeepAliveCount, count)
-		}
-	}
-	return keepAliveInputs{
-		enabled:  enabled,
-		idle:     idle,
-		interval: interval,
-		probes:   count,
-	}, nil
-}
-
 // allEnvKeys is every CERBERUS_* var the loader resolves. Each is both
 // the viper key and the literal environment-variable name — they are
 // identical by design so the historical CERBERUS_* contract is byte-exact.
